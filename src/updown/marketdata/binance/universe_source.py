@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -27,6 +28,16 @@ _logger = get_logger("marketdata.binance.universe_source")
 
 _MINUTE_WEIGHT = 2400
 """바이낸스 IP 분당 가중치 한도(실측 2026-11-03 · `probe_binance_public.sh`)."""
+
+_STAMP_LATE_MS = 29_999
+"""정산 펀딩 창의 끝을 이만큼 넓혀 묻는다 — 정산 시각은 분 단위로 맞추므로(`+30 초` 뒤 내림)
+정각보다 이만큼 늦게 찍힌 줄까지가 그 정각의 정산이다(실측: 정각 + 1 ~ 6 ms)."""
+_STAMP_EARLY_MS = 30_000
+"""같은 까닭으로 창의 앞을 이만큼 넓혀 묻는다(정각보다 일찍 찍힌 줄도 그 정각으로 맞춰진다)."""
+_FUNDING_PAGE = 1000
+"""정산 펀딩 길의 한 쪽 줄 수 상한(거래소 한도 — 더 크게 주면 제대로 안 온다)."""
+_FUNDING_MAX_PAGES = 400
+"""전 종목 길의 쪽 수 상한 — 하루 약 3 쪽이라 넉 달 치를 넘는 창은 잘못 부른 것으로 본다."""
 
 
 class UniverseSourceError(RuntimeError):
@@ -103,6 +114,37 @@ def _ms(day: date) -> int:
 
 def _ms_at(moment: datetime) -> int:
     return int(moment.astimezone(UTC).timestamp() * 1000)
+
+
+def funding_ask_window(start: datetime, end: datetime) -> tuple[int, int]:
+    """정산 펀딩 창 `[start, end]` 을 거래소에 묻는 ms 범위(양끝 포함) — 심볼별 · 전 종목 길 공통.
+
+    Args:
+        start: 첫 정산(포함 · 분 단위로 맞춘 시각 기준).
+        end: 마지막 정산(포함 · 분 단위로 맞춘 시각 기준).
+
+    Returns:
+        `(startTime, endTime)` — 분 맞춤의 반올림 폭만큼 앞뒤로 넓힌 값.
+
+    Note:
+        거래소는 정산을 정각보다 몇 ms 늦게 찍는다(2026-12-04 실측 — 같은 정산에 + 1 ms 251 줄 ·
+        + 6 ms 574 줄 · 정각에 찍힌 줄 0). `endTime` 을 정각으로 주면 그 정산이 통째로 안 온다 —
+        받은 뒤 분으로 맞추는 것만으로는 못 건진다. 넓혀 물은 뒤 `settle_minute_ms` 로 맞춘 시각이
+        창 안인 줄만 쓴다(창이 분 단위가 아닐 때 창 밖 정산이 딸려 오지 않게).
+    """
+    return _ms_at(start) - _STAMP_EARLY_MS, _ms_at(end) + _STAMP_LATE_MS
+
+
+def settle_minute_ms(stamped_ms: int) -> int:
+    """찍힌 ms 를 정산 시각(분 단위 ms)으로 맞춘다 — 30 초를 더해 분으로 내린다(연구 자료와 같게).
+
+    Args:
+        stamped_ms: 거래소가 찍은 정산 시각(ms).
+
+    Returns:
+        분 단위 ms.
+    """
+    return (stamped_ms + 30_000) // 60_000 * 60_000
 
 
 def parse_daily_bars(rows: list[Any], q: date) -> dict[date, tuple[float, float, float]]:
@@ -454,10 +496,14 @@ class BinanceUniverseSource:
 
         Note:
             `/fapi/v1/fundingRate` — 한 요청 최대 1,000 건이라 이어 받는다. 정산 시각은 거래소가 몇
-            ms 늦게 찍는 일이 있어 분 단위로 맞춘다(연구 자료와 같게). 이 길의 호출 한도는 IP 마다
-            5 분 500 번이다 — 부르는 쪽이 `pace_s` 를 그에 맞춘다(작업 설정).
+            ms 늦게 찍어 분 단위로 맞춘다(연구 자료와 같게). 그래서 창도 그 반올림 폭만큼 넓혀
+            묻는다(`funding_ask_window` · 전 종목 길과 같은 규칙) — `endTime` 을 정각으로 물으면
+            `end` 정각의 정산이 안 왔다(T1172 · 2026-12-04 실측). 분으로 맞춘 시각이 `[start, end]`
+            밖인 줄은 버린다. 이 길의 호출 한도는 IP 마다 5 분 500 번이다 — 부르는 쪽이 `pace_s` 를
+            그에 맞춘다(작업 설정).
         """
-        cursor, stop = _ms_at(start), _ms_at(end)
+        low, high = _ms_at(start), _ms_at(end)
+        cursor, stop = funding_ask_window(start, end)
         out: list[tuple[datetime, Decimal]] = []
         seen: set[datetime] = set()
         while cursor <= stop:
@@ -487,7 +533,9 @@ class BinanceUniverseSource:
                 except (TypeError, ValueError, KeyError, ArithmeticError) as exc:
                     raise UniverseSourceError(f"fundingRate 행 모양이 틀렸다: {raw!r:.80}") from exc
                 last = max(last, at_ms)
-                minute = (at_ms + 30_000) // 60_000 * 60_000
+                minute = settle_minute_ms(at_ms)
+                if not low <= minute <= high:
+                    continue
                 at = datetime.fromtimestamp(minute / 1000, tz=UTC)
                 if at in seen:
                     continue
@@ -498,6 +546,85 @@ class BinanceUniverseSource:
             cursor = last + 1
         out.sort(key=lambda item: item[0])
         return out
+
+    async def funding_pages(
+        self, start: datetime, end: datetime
+    ) -> AsyncIterator[list[tuple[str, datetime, Decimal]]]:
+        """전 종목의 `[start, end]` 정산 펀딩을 쪽마다 — `(심볼 · 정산 시각 · 요율)` (T1172).
+
+        Args:
+            start: 첫 정산(포함 · UTC · 분 단위로 맞춘 시각 기준).
+            end: 마지막 정산(포함 · UTC · 분 단위로 맞춘 시각 기준).
+
+        Yields:
+            한 쪽의 줄들. 거래소가 가진 **모든** 무기한(코인이 아닌 계약 · 다른 결제 통화 포함)이
+            섞여 온다 — 모집단은 부르는 쪽이 고른다. 같은 `(심볼, 찍힌 ms)` 줄은 한 번만 준다.
+
+        Raises:
+            UniverseSourceError: 못 받았거나 · 행 모양이 틀렸거나 · 시각 순서가 아니거나 · 찍힌 ms
+                하나에 한 쪽을 넘는 줄이 있어 시각으로 쪽을 넘길 수 없을 때. 그때까지 준 쪽은 부분
+                자료다 — 부르는 쪽이 버리고 심볼별 길로 물러선다.
+
+        Note:
+            `/fapi/v1/fundingRate` 를 심볼 없이 부른다 — 정산 하나(전 종목 약 800 줄)가 호출 한 번에
+            온다(심볼마다 부르면 수백 번 · 그 꼴이 실서버 IP 에서 403 으로 거절당했다 · 2026-12-04).
+            응답으로 확인한 규칙(2026-12-04 공개 응답 실측 — 호출 스무 번):
+
+            - 차례 = 찍힌 ms 오름차순 · 같은 ms 안은 심볼 이름순(두 번 불러 같은 차례).
+            - `startTime` · `endTime` 둘 다 **포함**. `limit` 은 1,000 까지(1,500 은 7 줄만 왔다).
+            - 정산 시각은 정각보다 몇 ms 늦게 찍힌다(같은 정산에 +1 ms 251 줄 · +6 ms 574 줄) —
+              `endTime` 을 정각으로 주면 그 정산이 통째로 빠진다. 그래서 창 끝을 분 맞춤의 반올림
+              폭만큼 넓혀 묻는다(`_STAMP_LATE_MS`).
+            - 쪽이 ms 묶음 중간에서 끊긴다(438 줄 묶음 가운데 120 줄만 온 쪽이 있었다) — 다음 쪽을
+              `마지막 ms + 1` 부터 물으면 남은 318 줄이 빠진다. 그래서 **마지막 ms 부터 다시**(포함)
+              묻고 이미 준 `(심볼, ms)` 는 거른다.
+        """
+        low, high = _ms_at(start), _ms_at(end)
+        cursor, stop = funding_ask_window(start, end)
+        given: set[str] = set()  # 커서 ms 에서 이미 준 심볼(다음 쪽이 그 ms 부터 다시 온다)
+        for _ in range(_FUNDING_MAX_PAGES):
+            body = await self._get(
+                "/fapi/v1/fundingRate",
+                {"startTime": str(cursor), "endTime": str(stop), "limit": str(_FUNDING_PAGE)},
+            )
+            if not isinstance(body, list):
+                raise UniverseSourceError("fundingRate(전 종목) 모양이 틀렸다")
+            page: list[tuple[str, datetime, Decimal]] = []
+            last = cursor
+            at_last: set[str] = set(given)
+            for raw in body:
+                try:
+                    row = cast("dict[str, Any]", raw)
+                    symbol = str(row["symbol"])
+                    at_ms = int(row["fundingTime"])
+                    rate = Decimal(str(row["fundingRate"]))
+                except (TypeError, ValueError, KeyError, ArithmeticError) as exc:
+                    raise UniverseSourceError(f"fundingRate 행 모양이 틀렸다: {raw!r:.80}") from exc
+                if at_ms < last:
+                    # 쪽 넘김의 전제(시각 오름차순)가 깨졌다 — 빠진 줄을 모른 채 넘기지 않는다.
+                    raise UniverseSourceError(
+                        f"fundingRate(전 종목) 가 시각 순서가 아니다: {at_ms} < {last}"
+                    )
+                if at_ms > last:
+                    last = at_ms
+                    at_last = set()
+                elif symbol in at_last:
+                    continue  # 앞 쪽이 이미 준 줄(커서 ms) · 같은 쪽 안 겹침
+                at_last.add(symbol)
+                minute = settle_minute_ms(at_ms)
+                if low <= minute <= high:
+                    page.append((symbol, datetime.fromtimestamp(minute / 1000, tz=UTC), rate))
+            if page:
+                yield page
+            if len(body) < _FUNDING_PAGE:
+                return
+            if last == cursor:
+                # 가득 찬 쪽이 전부 커서 ms — 다시 물어도 같은 쪽이 온다(시각으로는 못 넘긴다).
+                raise UniverseSourceError(
+                    f"fundingRate(전 종목) 한 ms({last})의 줄이 한 쪽({_FUNDING_PAGE})을 넘는다"
+                )
+            cursor, given = last, at_last
+        raise UniverseSourceError(f"fundingRate(전 종목) 쪽 수가 {_FUNDING_MAX_PAGES} 를 넘었다")
 
     async def daily_quotes(self, symbol: str, q: date, lookback_days: int) -> dict[date, float]:
         """심볼 하나의 [q - lookback - 1 일, q) 닫힌 일봉 거래대금.

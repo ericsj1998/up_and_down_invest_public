@@ -572,12 +572,14 @@ def register_funding_settle_job(
     Note:
         `market_lock` 을 선언한 매매법이 없으면 등록하지 않는다(할 일이 없다). 처음 한 번은 순위 창
         (선언 `window_days` + 여유) 전체를 채운다 — 끝난 달은 공개 월간 아카이브(폐지 심볼 포함 ·
-        심볼 약 700 x 창의 달 수 · 대개 404 로 바로 끝남 · 십여 분), 이번 달은 공개 API(지금 목록
-        심볼마다 한 번 · 호출 사이 `pace_s` 0.65 초 · 약 7 분). 그 뒤 정산마다 공개 API 로 심볼당
-        한 번(약 7 분). 못 받은 심볼은 그 돌림 안에서 쉬고 다시 받는다(바퀴 수 · 쉰 시간 상한은
-        설정 `funding_job` 블록 · T1171). await 하며 쉬므로 이벤트 루프를 막지 않는다. 메모리는
-        정산마다 부동소수 배열 하나(한 달 약 0.5 MB). 끝내 못 받으면 다음 정시에 다시 한다 —
-        그동안 러너는 그 정산을 "모름" 으로 읽고 확정하지 않는다(규칙 #8).
+        심볼 약 700 x 창의 달 수 · 대개 404 로 바로 끝남 · 십여 분), 이번 달은 공개 API. 공개 API 는
+        전 종목 길을 먼저 쓴다(심볼 없이 한 번에 · 정산 하나에 호출 두세 번 · 하루 치 약 네 번 ·
+        T1172). 그 길을 못 받거나 종목 수가 모자라면 심볼별 길로 물러선다(지금 목록 심볼마다 한 번 ·
+        호출 사이 `pace_s` 0.65 초 · 약 7 분 · 못 받은 심볼은 그 돌림 안에서 쉬고 다시 받는다 ·
+        바퀴 수 · 쉰 시간 상한은 설정 `funding_job` 블록 · T1171). await 하며 쉬므로 이벤트 루프를
+        막지 않는다. 메모리는 정산마다 부동소수 배열 하나(한 달 약 0.5 MB) + 전 종목 길의 심볼별 수
+        배열(한 달 약 1.5 MB). 끝내 못 받으면 다음 정시에 다시 한다 — 그동안 러너는 그 정산을
+        "모름" 으로 읽고 확정하지 않는다(규칙 #8).
     """
     from datetime import UTC, datetime, timedelta
 
@@ -627,6 +629,8 @@ def register_funding_settle_job(
                     "written": out.written,
                     "symbols": out.symbols,
                     "failed": out.failed,
+                    "via": out.via,
+                    "pages": out.pages,
                     "retried": out.retried,
                     "rounds": out.rounds,
                     "waited_s": round(out.waited_s, 1),

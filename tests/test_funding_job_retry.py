@@ -255,7 +255,7 @@ class TestRetriesKeepThePace:
         client = _Client(events, names, {"S02USDT", "S05USDT"})
         source = BinanceUniverseSource(cast("Any", client), pace_s=PACE, max_tries=1)
         store = MemStore()
-        cfg = _cfg(pace_s=PACE, fail_wait_s=1)
+        cfg = _cfg(pace_s=PACE, fail_wait_s=1, bulk=False)  # 심볼별 길의 간격을 본다
         out = asyncio.run(run_funding_settles(store, source, RULE, now=NOW, cfg=cfg, sleep=nap))
         assert (out.action, out.failed, out.retried) == ("computed", 0, 2)
         calls = [k for k, ev in enumerate(events) if ev[0] == "call"]

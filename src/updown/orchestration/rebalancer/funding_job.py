@@ -22,6 +22,15 @@
 길은 심볼을 다 받아야 줄이 나오므로 돌림이 끊기면(재기동) 받은 것은 버려지고 다음 돌림이 전부 다시
 받는다(아카이브 길은 달마다 적으므로 적힌 달은 다시 안 받는다).
 
+🔴 **공개 API 는 전 종목 길을 먼저 쓴다** (T1172 · 2026-12-04). 심볼 없이 부르면 정산 하나(전 종목
+약 800 줄)가 호출 한 번에 온다 — 심볼마다 부르는 꼴(수백 번 · 5 분 약 460 번)은 실서버 IP 에서
+주기적으로 403 으로 거절당했다. 모집단은 같은 심볼 목록으로 거르고 셈도 같다 — 같은 닷새 창을 두
+길로 받아 맞대니 심볼마다 받은 줄이 같고 적는 줄도 글자까지 같았다(정산 15 개 모두). 두 길은 같은
+창 규칙으로 묻는다: 거래소가 정산을 정각보다 몇 ms 늦게 찍어서 창 끝을 정각으로 물으면 가장 새
+정산이 안 온다(심볼별 길이 처음에 그랬다 — 가장 새 정산을 늘 미뤘다) → 분 맞춤의 반올림 폭만큼
+넓혀 묻는다. 전 종목 길을 못 받거나(오류) 받은 종목 수가 앞 정산보다 눈에 띄게 모자라면 까닭을
+남기고 심볼별 길(위 다시 받기)로 물러선다. 어느 길로 받았는지는 결과 `via` 에 있다.
+
 값 셈은 연구 표(T1059 표 스크립트)와 같다: 요율 x 격자 시간 ÷ 정산 간격 x 100 을
 부동소수로 셈하고 가운데값을 그 정확한 십진 표현으로 적는다. 정산 간격은 그 심볼의 앞 정산과의
 시간 차로 읽는다(간격이 바뀐 계약도 그 정산의 간격으로 맞춘다).
@@ -32,7 +41,7 @@ from __future__ import annotations
 import asyncio
 import statistics
 from array import array
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -84,6 +93,10 @@ class FundingJobConfig:
         fail_wait_max_s: 그 쉼의 상한(초). 원천이 `Retry-After` 를 더 길게 주면 그 값을 지킨다.
         retry_budget_s: 한 돌림에서 못 받아 쉰 초의 합 상한 — 다음 쉼이 이를 넘기면 그 돌림을
             접는다(줄을 안 적고 다음 정시가 다시).
+        bulk: 전 종목 길(심볼 없이 한 번에 · 정산 하나에 호출 두세 번)을 먼저 쓴다. 거짓이면
+            심볼별 길만 쓴다.
+        bulk_min_ratio: 전 종목 길로 받은 어느 정산의 종목 수가 바로 앞 정산의 이 비율 아래면
+            그 길의 값을 버리고 심볼별 길로 다시 받는다(쪽이 빠져 조용히 모자란 값을 막는다).
     """
 
     pace_s: float = 0.65
@@ -97,9 +110,15 @@ class FundingJobConfig:
     fail_wait_s: float = 20.0
     fail_wait_max_s: float = 300.0
     retry_budget_s: float = 2400.0
+    bulk: bool = True
+    bulk_min_ratio: float = 0.9
 
     def __post_init__(self) -> None:
         """값이 말이 되는지 — 띄우기 전에 터뜨린다(절대 규칙 #8)."""
+        if not 0 < self.bulk_min_ratio <= 1:
+            raise AnnouncementConfigError(
+                f"funding_job.bulk_min_ratio({self.bulk_min_ratio}) 는 0 초과 1 이하"
+            )
         if self.pace_s < 0 or self.archive_pace_s < 0:
             raise AnnouncementConfigError(
                 f"funding_job 간격이 음수다: {self.pace_s} · {self.archive_pace_s}"
@@ -139,13 +158,19 @@ def load_funding_job_config(path: Path = DEFAULT_CONFIG_PATH) -> FundingJobConfi
     if extra:
         raise AnnouncementConfigError(f"funding_job 에 모르는 칸: {extra}")
     whole = {"settle_s", "extra_days", "archive_lag_days", "source_tries", "retry_rounds"}
-    try:
-        values = {
-            name: int(value) if name in whole else float(value) for name, value in body.items()
-        }
-    except (TypeError, ValueError) as exc:
-        raise AnnouncementConfigError(f"funding_job 값이 수가 아니다: {body}") from exc
-    return FundingJobConfig(**cast("dict[str, Any]", values))
+    flags = {"bulk"}
+    values: dict[str, Any] = {}
+    for name, value in body.items():
+        if name in flags:
+            if not isinstance(value, bool):
+                raise AnnouncementConfigError(f"funding_job.{name} 은 true · false: {value!r}")
+            values[name] = value
+            continue
+        try:
+            values[name] = int(value) if name in whole else float(value)
+        except (TypeError, ValueError) as exc:
+            raise AnnouncementConfigError(f"funding_job 값이 수가 아니다: {body}") from exc
+    return FundingJobConfig(**values)
 
 
 class FundingSource(Protocol):
@@ -324,6 +349,9 @@ class FundingOutcome:
         retried: 처음엔 못 받았다가 다시 받아 받은 심볼 수.
         rounds: 다시 받은 바퀴 수(첫 바퀴 빼고).
         waited_s: 못 받아 쉰 초의 합.
+        via: 공개 API 를 어느 길로 받았나 — `bulk`(전 종목 한 번에) · `symbols`(심볼별) ·
+            빈 글(공개 API 에 안 물었다).
+        pages: 전 종목 길로 받은 쪽 수(= 호출 수). 그 길을 안 썼으면 0.
     """
 
     market: str
@@ -337,6 +365,8 @@ class FundingOutcome:
     retried: int = 0
     rounds: int = 0
     waited_s: float = 0.0
+    via: str = ""
+    pages: int = 0
 
 
 def month_after(year: int, month: int) -> datetime:
@@ -632,7 +662,7 @@ async def run_funding_settles(
     want = set(missing)
     values: dict[datetime, array[float]] = {at: array("d") for at in missing}
 
-    def fold(rows: list[tuple[datetime, Decimal]]) -> None:
+    def fold(rows: Sequence[tuple[datetime, Decimal | float]]) -> None:
         """받은 심볼 하나의 줄을 정산마다의 값 배열에 넣는다.
 
         Args:
@@ -647,7 +677,28 @@ async def run_funding_settles(
             # 연구 표와 같은 순서의 부동소수 셈(요율 x 격자 ÷ 간격 x 100)
             values[at].append(float(rate) * float(settle) / hours * 100)
 
-    fetch = await _fetch_symbols(source, symbols, start, end, cfg, fold, sleep)
+    # 전 종목 길 먼저(호출 몇 번) — 못 받거나 모자라면 심볼별 길로 물러선다(T1172).
+    via, pages = "symbols", 0
+    bulk = await _fetch_bulk(source, symbols, start, end, cfg)
+    if bulk is not None:
+        for symbol in symbols:
+            rows = bulk.rows_of(symbol)
+            if rows:
+                fold(rows)
+        short = await _bulk_short(store, market, missing, values, settle, cfg.bulk_min_ratio)
+        if short:
+            # 조용히 넘기지 않는다(#8) — 까닭을 남기고 받은 값을 버린 뒤 심볼별 길로 다시 받는다.
+            _logger.warning(
+                "funding_settle_bulk_rejected",
+                payload={"market": market, "reason": short, "pages": bulk.pages, "rows": bulk.rows},
+            )
+            for bucket in values.values():
+                del bucket[:]
+        else:
+            via, pages = "bulk", bulk.pages
+    fetch = _Fetch()
+    if via == "symbols":
+        fetch = await _fetch_symbols(source, symbols, start, end, cfg, fold, sleep)
     if fetch.failed:
         return FundingOutcome(
             market=market,
@@ -663,6 +714,7 @@ async def run_funding_settles(
             retried=fetch.retried,
             rounds=fetch.rounds,
             waited_s=fetch.waited_s,
+            via=via,
         )
     out: list[FundingRow] = []
     deferred: datetime | None = None
@@ -689,6 +741,8 @@ async def run_funding_settles(
             retried=fetch.retried,
             rounds=fetch.rounds,
             waited_s=fetch.waited_s,
+            via=via,
+            pages=pages,
         )
     await store.add(market, out)
     return FundingOutcome(
@@ -701,7 +755,148 @@ async def run_funding_settles(
         retried=fetch.retried,
         rounds=fetch.rounds,
         waited_s=fetch.waited_s,
+        via=via,
+        pages=pages,
     )
+
+
+@dataclass(slots=True)
+class _Bulk:
+    """전 종목 길로 받은 줄 — 심볼마다 `(분 단위 정산 시각(초), 요율)` 을 수 배열로 든다.
+
+    Attributes:
+        times: 심볼 → 정산 시각(epoch 초 · 분 단위) 오름차순.
+        rates: 심볼 → 요율(부동소수 · `times` 와 같은 자리).
+        pages: 받은 쪽 수(= 호출 수).
+        rows: 모집단 심볼의 줄 수.
+
+    Note:
+        처음 채우기는 한 달 치(약 10 만 줄)를 한꺼번에 든다 — 파이썬 객체로 들면 수십 MB 라 수
+        배열로 든다(약 1.5 MB). 요율은 심볼별 길의 셈(`float(rate)`)과 같은 변환을 먼저 한 값이다.
+    """
+
+    times: dict[str, array[int]] = field(default_factory=dict[str, "array[int]"])
+    rates: dict[str, array[float]] = field(default_factory=dict[str, "array[float]"])
+    pages: int = 0
+    rows: int = 0
+
+    def rows_of(self, symbol: str) -> list[tuple[datetime, float]]:
+        """그 심볼의 줄을 셈하는 꼴로 돌려준다.
+
+        Args:
+            symbol: 심볼.
+
+        Returns:
+            `(정산 시각, 요율)` 오름차순 — 받은 줄이 없으면 빈 열.
+        """
+        stamps = self.times.get(symbol)
+        if stamps is None:
+            return []
+        rates = self.rates[symbol]
+        return [(datetime.fromtimestamp(s, tz=UTC), rates[k]) for k, s in enumerate(stamps)]
+
+
+async def _fetch_bulk(
+    source: FundingSource,
+    symbols: Sequence[str],
+    start: datetime,
+    end: datetime,
+    cfg: FundingJobConfig,
+) -> _Bulk | None:
+    """전 종목 길로 창 전체를 받는다 — 못 쓰면 None(부르는 쪽이 심볼별 길로 물러선다).
+
+    Args:
+        source: 원천. `funding_pages(start, end)` 가 없으면(옛 원천 · 시험 대역) 이 길을 안 쓴다.
+        symbols: 모집단 심볼(이 밖의 줄 — 코인이 아닌 계약 · 다른 결제 통화 — 은 버린다).
+        start: 받을 첫 정산(포함).
+        end: 받을 마지막 정산(포함).
+        cfg: 설정(`bulk` 가 거짓이면 이 길을 안 쓴다).
+
+    Returns:
+        받은 줄. 설정이 껐거나 · 원천에 그 길이 없거나 · 받다가 실패했으면 None — 실패는 경고로
+        남긴다(형 · 상태 · `Retry-After` · 받은 쪽 수 · #8). 받은 일부는 쓰지 않는다.
+
+    Note:
+        같은 심볼 · 같은 분의 줄이 둘이면 먼저 온 것만 든다(심볼별 길과 같다 · 시각 오름차순이라
+        바로 앞 줄과만 견주면 된다).
+    """
+    pages = getattr(source, "funding_pages", None)
+    if not cfg.bulk or not callable(pages):
+        return None
+    reader = cast(
+        "Callable[[datetime, datetime], AsyncIterator[list[tuple[str, datetime, Decimal]]]]", pages
+    )
+    wanted = set(symbols)
+    out = _Bulk()
+    try:
+        async for page in reader(start, end):
+            out.pages += 1
+            for symbol, at, rate in page:
+                if symbol not in wanted:
+                    continue
+                stamp = int(at.timestamp())
+                stamps = out.times.get(symbol)
+                if stamps is None:
+                    stamps = out.times[symbol] = array("q")
+                    out.rates[symbol] = array("d")
+                elif stamps[-1] == stamp:
+                    continue
+                stamps.append(stamp)
+                out.rates[symbol].append(float(rate))
+                out.rows += 1
+    except Exception as exc:
+        _logger.warning(
+            "funding_settle_bulk_failed",
+            payload={**error_fields(exc), "pages": out.pages, "rows": out.rows},
+        )
+        return None
+    _logger.info(
+        "funding_settle_bulk_fetched",
+        payload={"pages": out.pages, "rows": out.rows, "symbols": len(out.times)},
+    )
+    return out
+
+
+async def _bulk_short(
+    store: FundingStore,
+    market: str,
+    missing: Sequence[datetime],
+    values: dict[datetime, array[float]],
+    settle: int,
+    ratio: float,
+) -> str:
+    """전 종목 길로 받은 값이 모자란 정산이 있으면 그 까닭 — 없으면 빈 글.
+
+    Args:
+        store: 저장소(창 밖 앞 정산의 종목 수를 읽는다).
+        market: 표 열쇠.
+        missing: 이번에 채울 정산(오름차순).
+        values: 정산마다 받은 값.
+        settle: 정산 격자(시간).
+        ratio: 앞 정산 종목 수의 이 비율 아래면 모자란 것으로 본다.
+
+    Returns:
+        까닭. 받은 줄이 하나도 없거나, 어느 정산의 종목 수가 바로 앞 정산(이번 창 안이면 그 값 ·
+        아니면 표)의 `ratio` 배 아래일 때. 앞 정산을 모르면(표가 비었다) 그 정산은 안 본다.
+
+    Note:
+        전 종목 길은 쪽을 이어 받는다 — 쪽이 빠지면 값이 조용히 모자란다. 심볼별 길은 못 받은
+        심볼을 세지만 이 길은 셀 것이 없어 종목 수로 가늠한다. 가장 새 정산이 얇은 것(거래소가
+        아직 덜 적음)도 여기 걸린다 — 심볼별 길이 몇 분 뒤 다시 받아 본다.
+    """
+    if not any(len(values[at]) for at in missing):
+        return "받은 줄이 없다"
+    step = timedelta(hours=settle)
+    for k, at in enumerate(missing):
+        before = at - step
+        if k and missing[k - 1] == before:
+            floor_count = len(values[before])
+        else:
+            got = await store.rows(market, before, before)
+            floor_count = got[-1][2] if got else 0
+        if floor_count and len(values[at]) < ratio * floor_count:
+            return f"{at.isoformat()} 종목 {len(values[at])} < 앞 정산 {floor_count} x {ratio}"
+    return ""
 
 
 async def _previous_count(
