@@ -595,6 +595,82 @@ def add_key(record_id: str, run: str = "") -> str:
     return order_key(record_id, "add", 0, run)
 
 
+LOCK_KIND = "lock"
+"""잠그기(시장 · 코인 상태 일부 확정) 주문의 이름 속 종류 코드 앞머리 (T1060) — 매매의 잠그기 줄
+번호가 붙는다(`lock0` · `lock1` · …).
+
+⚠️ 청산 종류(`tp` · `sl` · `cl`)와 **다른 이름**이어야 한다 — 대조가 "이 매매 이름의 청산 체결이
+있다 = 이 몫은 나갔다" 로 읽는 길(`names_exit_of`)에 일부 확정 체결이 걸리면 남은 몫을 든 몫을
+닫힌 것으로 적는다."""
+
+
+def lock_kind(part: int) -> str:
+    """잠그기 줄 번호의 이름 속 종류 코드 — `lock{번호}`."""
+    if part < 0:
+        raise OrderMappingError(f"잠그기 줄 번호가 {part} 다")
+    return f"{LOCK_KIND}{part}"
+
+
+def lock_order(
+    record: TradeRecord,
+    instrument: Instrument,
+    contracts: int,
+    *,
+    run: str = "",
+    attempt: int = 0,
+    part: int = 0,
+) -> OrderRequest:
+    """잠그기 — 보유의 일부를 줄이기 전용 시장가로 판다 (T1060).
+
+    Args:
+        record: 보유 중인 원장 기록(잠그기 줄 `locks[part]` 이 있다).
+        instrument: 대상 종목.
+        contracts: 팔 계약 수.
+        run: 판 표식.
+        attempt: 같은 잠그기의 몇 번째 주문인가(덜 체결돼 남은 만큼 다시 낼 때 1, 2 …).
+        part: 잠그기 줄 번호(매매 하나에 잠그기마다 한 줄).
+
+    Returns:
+        시장가 줄이기 주문(`CLOSE` 종류라 `reduce_only` 다 — 반대 포지션을 새로 열지 않는다).
+
+    Raises:
+        OrderMappingError: 계약 수가 0 이하인 경우.
+
+    Note:
+        ⭐ 멱등키는 잠그기 줄마다 `{뿌리}:lock{줄}:{attempt}` — 재시작 뒤 이 이름으로 체결을 찾는다
+        (규칙 #6).
+    """
+    if contracts <= 0:
+        raise OrderMappingError(f"계약 수가 {contracts} 다 — 확정할 것이 없다")
+    return OrderRequest(
+        instrument=instrument,
+        side=_exit_side(record.direction),
+        order_kind=OrderKind.CLOSE,
+        order_type=OrderType.MARKET,
+        quantity=Decimal(contracts),
+        price=None,
+        idempotency_key=lock_key(record.trade_id, run, attempt, part=part),
+        approved_order_id=record.trade_id,
+        leg_index=attempt,
+        revision_id=f"{record.trade_id}:{lock_kind(part)}-{attempt}",
+    )
+
+
+def lock_key(record_id: str, run: str = "", attempt: int = 0, *, part: int = 0) -> str:
+    """잠그기 주문의 멱등키 (T1060).
+
+    Args:
+        record_id: 매매 id.
+        run: 판 id.
+        attempt: 몇 번째 주문인가.
+        part: 잠그기 줄 번호.
+
+    Returns:
+        `{뿌리}:lock{줄}:{attempt}`.
+    """
+    return order_key(record_id, lock_kind(part), attempt, run)
+
+
 SENTINEL_RR = Decimal(50)
 """이 배수(리스크 대비) 이상의 익절 목표는 **주문하지 않는다** (2026-08-26 실사고).
 
@@ -607,8 +683,14 @@ SENTINEL_RR = Decimal(50)
 """
 
 
-FORMAL_MOVE = Decimal("0.5")
+FORMAL_MOVE = Decimal("0.9")
 """진입가의 이 비율 이상 떨어진 목표도 **형식 목표**로 본다 (T823 · 사용자 결정 2026-11-10).
+
+🔵 T1162(2026-12-03) — 0.5 → 0.9. 진짜 목표가 진입가의 절반보다 멀리 놓이는 다리가 생겼다:
+급락 되돌림 8R 보험 익절 = 진입가 +80% · 삼각 숏 5R 익절 = 손절 10% 면 -50%(연구 값의 큰 몫이
+2025-10-10 폭락 날 손절 10 ~ 15% 줄의 -50 ~ -75% 목표). 형식 목표는 그대로 형식이다
+(숏 진입가 x 0.05 = 0.95 · 사건 숏 x 0.01 = 0.99 · 사건 롱 x 10 = 9 · 롱 1000R 은 `SENTINEL_RR`).
+0.9 도 관습값이다(0.8 과 0.95 사이) — 손절 18% 넘는 삼각 숏의 5R 은 형식으로 읽힌다(닿으려면 -90%).
 
 숏 다리는 "목표 없음" 을 진입가 x 0.05 로 적는다(가격이 95% 움직여야 닿는다). 리스크 배수로만
 가르면 그 값이 0.95 ÷ 손절 거리가 되어, 손절이 1.9% 보다 넓은 매매에서는 `SENTINEL_RR` 아래로

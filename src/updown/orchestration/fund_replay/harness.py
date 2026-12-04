@@ -21,19 +21,27 @@ from bisect import bisect_right
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
 from updown.analysis.indicators.open_bar import OPEN_LOOKBACK_DAYS
 from updown.analysis.indicators.reference import RefNeeds, needs_of, reference_regime
-from updown.analysis.playbook.types import BreadthDays, OpenBarAdd
+from updown.analysis.playbook.types import (
+    BreadthDays,
+    CoinFundingLock,
+    CoinLock,
+    MarketLock,
+    OpenBarAdd,
+)
 from updown.common.domain.instrument import Timeframe
 from updown.common.domain.releases import ReleaseSchedule
 from updown.common.domain.session import MarketCalendar
+from updown.common.domain.venue_series import VenueSeries
 from updown.decision.allocation import Basket, as_members
+from updown.decision.rank_order import lookback_return, rank_order
 from updown.marketdata.ingest.timeframes import interval
 from updown.orchestration.fund_replay.runner_rules import (
     ContractSpec,
@@ -63,6 +71,8 @@ from updown.orchestration.walkforward.ref_inputs import (
     ranked_days,
     washed_rule_of,
 )
+from updown.orchestration.walkforward.sealed import SealBreachError
+from updown.orchestration.walkforward.venue_inputs import venue_bars_of
 from updown.portfolio.performance import TwrLedger
 
 if TYPE_CHECKING:
@@ -101,11 +111,7 @@ def marked_pnl(record: TradeRecord, mark: Decimal) -> Decimal:
     if record.margin_used is None or record.entry <= 0 or mark <= 0:
         return Decimal(0)
     sign = record.direction.sign
-    if record.half_at is None:
-        average = mark
-    else:
-        taken = record.planned_first if record.half_price is None else record.half_price
-        average = (taken + mark) / Decimal(2)
+    average = record.average_with(mark)  # 반익 · 잠그기 줄을 반영(`exit_average` 와 같은 식)
     base = record.margin_used
     exposure = (
         record.filled_leverage
@@ -120,6 +126,38 @@ def marked_pnl(record: TradeRecord, mark: Decimal) -> Decimal:
 
 class ReplayInputError(RuntimeError):
     """재현에 판이 선언한 진입 문의 입력이 빠졌다 — 걷기 전에 멈춘다(T968 · 규칙 #8)."""
+
+
+@dataclass(frozen=True, slots=True)
+class MarketLockTables:
+    """시장 일부 확정(`market_lock` · T1060)의 재현 입력 — 과거 표를 읽은 것.
+
+    Attributes:
+        ranks: `FundingRankRule.table_market → (정산 시각, 순위)` 오름차순 — 실계좌는 엔진 작업이
+            적은 정산 줄로 러너가 낸다(`lock_ranks_now`).
+        ref: 기준 종목(BTC) 1H 종가 `{봉이 닫힌 시각: 종가}` — 실계좌는 러너가 받는다.
+        end: 표 끝(이 뒤 시각은 모름).
+        coin_funding: 판 종목 → 그 코인 `(정산 시각, % / 8h)` 오름차순(코인 펀딩 잠그기 ·
+            실계좌는 러너가 공개 원천에서 받는다 · `coin_funding_now`). 없는 종목은 모름.
+
+    Note:
+        걸음마다 그 시각까지의 최근 몇 줄만 세션에 넣는다(실계좌 러너와 같은 꼴 · 앞보기 없음).
+    """
+
+    ranks: Mapping[str, Sequence[tuple[datetime, Decimal | None]]]
+    ref: Mapping[datetime, Decimal]
+    end: datetime
+    coin_funding: Mapping[str, Sequence[tuple[datetime, Decimal]]] = field(
+        default_factory=lambda: dict[str, Sequence[tuple[datetime, Decimal]]]()
+    )
+
+
+LOCK_RANK_ROWS = 12
+"""재현이 걸음마다 넣는 펀딩 순위 줄 수(정산 12 번 = 4 일 · 실계좌 `LOCK_RANK_DAYS` 를 덮는다)."""
+LOCK_REF_HOURS_PAD = 6
+"""기준 1H 종가를 선언 시간 위로 더 넣는 시간(앞 점검 · 체결 시각 점검을 덮는다)."""
+COIN_FUNDING_HOURS = 48
+"""재현이 걸음마다 넣는 코인 펀딩 앞 시간(평균 창 24h + 앞 점검 · 실계좌 러너가 받는 폭과 같다)."""
 
 
 _FRAME_MINUTES = {Timeframe.M15: 15, Timeframe.H1: 60, Timeframe.H4: 240}
@@ -252,6 +290,10 @@ class FundReplay:
         allow_unknown_inputs: bool = False,
         event_calendar: MarketCalendar | None = None,
         announcements: Sequence[Announcement] | None = None,
+        market_lock: MarketLockTables | None = None,
+        live_walk: bool = False,
+        venue: Mapping[str, VenueSeries] | None = None,
+        rank_refs: Callable[[str, Timeframe, datetime], Decimal | None] | None = None,
     ) -> None:
         """걸음을 준비한다.
 
@@ -281,6 +323,22 @@ class FundReplay:
                 ≤ 시계** 인 것만 세션에 넣는다(실계좌 러너 `_inject_announcements` 와 같은 꼴 ·
                 앞보기 없음). None 이면 모르는 것으로 돈다(그 선언의 다리는 진입 0 — 시작 점검이
                 막는다).
+            market_lock: 시장 일부 확정의 과거 표(T1060 · 펀딩 순위 · 기준 1H 종가). 걸음마다 그
+                시각까지의 최근 줄만 세션에 넣는다. None 이면 모르는 것으로 돈다(확정 0 — 시작
+                점검이 막는다).
+            live_walk: 실계좌 걸음 꼴(T1060 · `FR_WALK=live`) — 판은 판 축으로 걷고 축 사이 정시엔
+                러너의 봉 사이 시계와 같은 점검만 한다(`_between`). 기본 = 옛 걸음.
+            venue: 다른 거래소 15 분봉 열(판 계약 이름 → 과거 전체 열 · T973 `venue_bars` · 폭락
+                바닥 롱의 판정 자료). 걸음마다 **그 시각까지 닫힌 봉**의 끝 `venue_bars` 개를 세션에
+                넣는다(실계좌 러너 `_inject_venue` · `VenueCache.get` 과 같은 꼴 · 앞보기 없음).
+                None(기본)이면 예전과 같다 — 넣지 않는다(그 선언의 다리는 판정 자료 없음 = 진입 0).
+            rank_refs: `(종목, 축, 봉 시작) → 그 봉 종가` — 같은 봉 차례(`same_bar_rank` ·
+                T1162 ⑥)의 앞 N 봉 종가가 판 봉 창(창 시작 앞 수백 봉) 밖일 때 읽는 과거
+                표(T1165). 실계좌 러너는 급전 창(800 봉) 밖이라 REST 로 그 봉 하나를 받는다
+                (`LiveRunner._rank_ref`) — 재현은 같은 거래소 과거 표로 대신한다. 표에도
+                없으면 점수 없음(맨 뒤 · 실계좌 "못 받으면 맨 뒤"). None 이면 받을 길이 없다 —
+                그 선언이 있으면 시작 점검이 막고(`allow_unknown_inputs` 로만 돈다), 그때 창
+                밖인 판은 차례에서 뺀다(씨앗 자리 그대로 · `rank_stats` 에 센다).
 
         Raises:
             ReplayInputError: 판의 매매법이 선언한 문의 입력이 없을 때(`allow_unknown_inputs` 거짓).
@@ -298,6 +356,26 @@ class FundReplay:
         self._allow_unknown = allow_unknown_inputs
         self._event_calendar = event_calendar
         self._announcements = announcements
+        self._lock = market_lock
+        self._live_walk = live_walk
+        """실계좌 걸음 꼴(T1060 · `FR_WALK=live`) — 판 축으로 걷고 축 사이 정시엔 점검만."""
+        self._lock_times: dict[str, list[datetime]] = (
+            {}
+            if market_lock is None
+            else {key: [row[0] for row in rows] for key, rows in market_lock.ranks.items()}
+        )
+        self._coin_times: dict[str, list[datetime]] = {}
+        self._venue = venue
+        self._rank_refs = rank_refs
+        self.rank_stats: dict[str, int] = {}
+        """같은 봉 차례 깔때기(T1165) — `ranked`(차례를 편 시각) · `reordered`(씨앗 차례와
+        달라짐) · `ref_window`(앞 종가를 판 봉 창에서) · `ref_table`(과거 표에서) ·
+        `ref_missing`(표에도 없음 = 점수 없음 · 맨 뒤) · `no_ref_source`(받을 길 없음 = 차례에서
+        뺌) · `board_ended`(봉인 끝 · 멈춘 판 = 걷지 않으므로 뺌). 재현 결과에 싣는다 — 차례가
+        한 번도 안 선 것을 숫자로 본다."""
+        self._funding_times: dict[int, list[datetime]] = {}
+        """판(id)마다 정산 시각 열 — `_inject_funding` 이 처음 쓸 때 짓는다."""
+        """코인 펀딩 표의 종목별 정산 시각 열(처음 넣을 때 한 번 만든다)."""
         # T1045 — 판마다 넣을 사건(그 판 계약 · 그 판 다리 갈래 · 본 시각 순)과 그 시각 열.
         self._announced: dict[str, tuple[list[datetime], list[Announcement]]] = {}
         for board in self.boards:
@@ -352,7 +430,15 @@ class FundReplay:
             missing.append("순위 폭(entry_ranked_breadth)")
         if announcement_kinds_of(books) and self._announcements is None:
             missing.append("공지 사건(entry_announcement)")
+        if (
+            any(getattr(b, "same_bar_rank", None) is not None for b in books)
+            and self._rank_refs is None
+        ):
+            # T1165 — 앞 N 봉(2,880 = 120 일) 종가는 창 앞쪽 몇 달 동안 판 봉 창 밖이다. 받을 길이
+            # 없으면 그동안 차례가 반쯤만 서는데 결과는 그럴듯하게 나온다(T968 과 같은 꼴).
+            missing.append("같은 봉 차례의 창 밖 앞 종가(same_bar_rank · rank_refs)")
         missing += self._open_add_gaps(start, end)
+        missing += self._lock_gaps(start, end)
         if start is not None:
             have = bisect_right(self._ref_ends, start)
             need = max(
@@ -436,9 +522,125 @@ class FundReplay:
                 if timedelta(minutes=board.minutes) > interval(rule.timeframe)
             }
         )
-        if coarse:
+        if coarse and not self._live_walk:
             out.append(f"점검 봉보다 굵게 걷는 판 {len(coarse)}개({', '.join(coarse[:5])})")
         return out
+
+    def _lock_gaps(self, start: datetime | None, end: datetime | None) -> list[str]:
+        """시장 일부 확정(`market_lock`)을 선언한 판의 입력 빠짐 (T1060 · T968 같은 꼴).
+
+        Args:
+            start: 걷기 시작(주면 표가 그 시각부터 덮는지 본다).
+            end: 걷기 끝.
+
+        Returns:
+            빠진 것 설명들 — 표 없음 · 순위 · 기준 봉이 창을 못 덮음 · 점검 간격보다 굵게 걷는 판.
+        """
+        rules: list[tuple[ReplayBoard, MarketLock]] = [
+            (board, cast("MarketLock", rule))
+            for board in self.boards
+            for b in board.session.playbooks
+            if (rule := getattr(b, "market_lock", None)) is not None
+        ]
+        coins: list[tuple[ReplayBoard, CoinLock]] = [
+            (board, rule)
+            for board in self.boards
+            for b in board.session.playbooks
+            for rule in cast("tuple[CoinLock, ...]", getattr(b, "coin_locks", ()) or ())
+        ]
+        if not rules and not coins:
+            return []
+        out: list[str] = []
+        lock = self._lock
+        if lock is None:
+            out.append("시장 일부 확정 표(market_lock)")
+        elif (
+            coins
+            and not lock.coin_funding
+            and any(isinstance(rule, CoinFundingLock) for _b, rule in coins)
+        ):
+            # 펀딩 표가 통째로 없으면 멈춘다 — 종목 하나가 빠진 것은 그 잠그기만 모름으로 센다
+            # (실계좌도 원천에 없는 짝은 모름이다).
+            out.append("코인 펀딩 표(coin_locks)")
+        if lock is not None and rules and start is not None and end is not None:
+            for key in sorted({rule.funding.table_market for _board, rule in rules}):
+                rows = lock.ranks.get(key, ())
+                known = [at for at, value in rows if value is not None]
+                if not known or known[0] > start or rows[-1][0] < end - timedelta(hours=8):
+                    have = "없음" if not known else f"{known[0]:%Y-%m-%d} ~ {rows[-1][0]:%Y-%m-%d}"
+                    out.append(f"펀딩 순위 {key} 가 창을 못 덮음({have})")
+            hours = max(rule.ref_hours for _board, rule in rules)
+            first = utc_hour(start) - timedelta(hours=hours + LOCK_REF_HOURS_PAD)
+            # 마지막 점검 = 끝 시각을 정시로 내린 시각(그 뒤 15 분 걸음은 같은 점검을 다시 본다) —
+            # 표 끝이 그 정시면 창을 덮는다(23:45 끝 창 · 23 시 끝 표 · F 재현 첫 띄움에서 멈췄다).
+            last = utc_hour(end)
+            if first not in lock.ref or last not in lock.ref or lock.end < last:
+                out.append(f"기준 1H 종가 표가 창을 못 덮음(끝 {lock.end:%Y-%m-%d %H} 시)")
+        # 걸음이 점검 간격보다 굵으면 점검 시각을 몇 시간 늦게 지난 값으로 보게 된다(실계좌는
+        # 정시마다 깨운다) — 재현 판은 점검 간격 이하로 걸어야 한다.
+        every: list[tuple[ReplayBoard, MarketLock | CoinLock]] = [*rules, *coins]
+        coarse = sorted(
+            {
+                board.symbol
+                for board, rule in every
+                if timedelta(minutes=board.minutes) > timedelta(hours=rule.check_hours)
+            }
+        )
+        if coarse and not self._live_walk:
+            out.append(f"일부 확정 점검보다 굵게 걷는 판 {len(coarse)}개({', '.join(coarse[:5])})")
+        return out
+
+    def _inject_lock(self, board: ReplayBoard, t: datetime) -> None:
+        """그 판에 잠그기의 바깥 값(그 시각까지 최근 줄)을 넣는다 — 실계좌 러너와 같은 꼴.
+
+        선언이 없는 판은 손대지 않는다. 표가 없으면 비운다(모름 · 시작 점검이 먼저 막는다).
+        코인 펀딩은 그 판 종목의 `t` 이하 정산(앞 `COIN_FUNDING_HOURS` 시간)만.
+        """
+        locks: dict[str, MarketLock] = {
+            rule.funding.table_market: rule
+            for b in board.session.playbooks
+            if (rule := cast("MarketLock | None", getattr(b, "market_lock", None))) is not None
+        }
+        coins = any(
+            isinstance(rule, CoinFundingLock)
+            for b in board.session.playbooks
+            for rule in cast("tuple[CoinLock, ...]", getattr(b, "coin_locks", ()) or ())
+        )
+        if not locks and not coins:
+            return
+        s = board.session
+        lock = self._lock
+        if lock is None or t > lock.end:
+            s.market_lock_ranks = {}
+            s.market_lock_ref = None
+            s.coin_funding = None
+            return
+        if coins:
+            rows = lock.coin_funding.get(board.symbol)
+            if rows is None:
+                s.coin_funding = None
+            else:
+                times = self._coin_times.setdefault(board.symbol, [at for at, _v in rows])
+                hi = bisect_right(times, t)
+                lo = bisect_right(times, t - timedelta(hours=COIN_FUNDING_HOURS))
+                s.coin_funding = tuple(rows[lo:hi])
+        if not locks:
+            return
+        ranks: dict[str, tuple[tuple[datetime, Decimal | None], ...]] = {}
+        for key in locks:
+            rows_r = lock.ranks.get(key)
+            if rows_r is None:
+                continue
+            k = bisect_right(self._lock_times[key], t)
+            ranks[key] = tuple(rows_r[max(0, k - LOCK_RANK_ROWS) : k])
+        s.market_lock_ranks = ranks
+        hours = max(rule.ref_hours for rule in locks.values()) + LOCK_REF_HOURS_PAD
+        top = utc_hour(t)
+        s.market_lock_ref = {
+            at: lock.ref[at]
+            for at in (top - timedelta(hours=h) for h in range(hours + 1))
+            if at in lock.ref
+        }
 
     def run(self, start: datetime, end: datetime) -> ReplayResult:
         """`start` 다음 시간부터 `end` 까지 한 시간씩 민다.
@@ -470,6 +672,7 @@ class FundReplay:
             of_day = t.hour * 60 + t.minute
             due = [b for b in self.boards if of_day % b.minutes == 0]
             self._rnd.shuffle(due)
+            due = self._rank_due(due, t)
             for board in due:
                 if self._membership is not None:
                     allowed = self._membership(board.symbol, t)
@@ -479,8 +682,15 @@ class FundReplay:
                         continue
                 self._halt_if_exhausted(board, t)
                 self._inject_announcements(board, t)
+                self._inject_lock(board, t)
+                self._inject_venue(board, t)
                 board.session.step()
                 self._after_step(board, t)
+            if self._live_walk and on_hour:
+                # T1060 — 실계좌 걸음 꼴: 판 축(4H) 사이 정시엔 러너의 봉 사이 시계와 같은 점검만
+                for board in self.boards:
+                    if board.minutes > 60 and of_day % board.minutes != 0:
+                        self._between(board, t)
             if on_hour and t.hour % 4 == 0:
                 self.coordinator.tick()
             if on_hour and t.hour == 0:
@@ -488,6 +698,177 @@ class FundReplay:
                 self.result.equity.append((t, balance))
                 self.result.mtm.append((t, balance + self.open_value()))
         return self.result
+
+    def _rank_due(self, due: list[ReplayBoard], t: datetime) -> list[ReplayBoard]:
+        """같은 신호 봉 진입 차례(`same_bar_rank` · T1162 ⑥)를 선언한 판만 그 차례로 다시 편다.
+
+        실계좌 러너의 판 사이 줄(`walkforward.rank_turn`)과 같은 셈이다 — 그 시각이 신호 봉 마감
+        (축 경계) 또는 조기 진입 분이고 그 다리에 자격이 있는 판들의 자리에, 수익 작은 종목부터
+        (`decision.rank_order`) 다시 넣는다. 다른 판의 자리 · 씨앗 차례는 그대로다.
+
+        Args:
+            due: 이 시각에 걸을 판(씨앗으로 섞인 차례).
+            t: 시각.
+
+        Returns:
+            새 차례. 선언한 판이 둘 미만이면 그대로.
+
+        Raises:
+            SealBreachError: 판 커서가 시계보다 한 걸음 넘게 뒤다(`_closed_at` · 진짜 미래 요구).
+            KeyError: 선언한 축을 판 급전이 안 들고 있다(설정 결함 — 차례 없이 조용히 걷지 않는다).
+
+        Note:
+            🔴 T1165 결함(12-03): 봉을 `inner.judged(tf, at=t)` 로 읽었는데 이 함수는 판 걸음
+            (`session.step()` = 커서를 한 걸음 민 뒤 판정) **앞**에서 불려 그때 커서는 아직
+            `t - 걸음` 이다 — 봉인 급전이 `SealBreachError` 를 냈고 `except Exception: continue` 가
+            삼켜 자격 판이 늘 0 이었다(재현에서 차례가 한 번도 안 섰다 · 흔적 없음). 이제 `t` 에
+            닫힌 봉을 `_closed_at` 으로 읽고(실계좌 러너도 그 봉을 받은 뒤 줄을 선다) 예외는 삼키지
+            않는다. 앞 N 봉 종가가 판 봉 창 밖이면 `rank_refs`(과거 표)에서 읽는다.
+        """
+        slots: list[int] = []
+        scores: dict[str, Decimal | None] = {}
+        stats = self.rank_stats
+        for k, board in enumerate(due):
+            s = board.session
+            book = next((b for b in s.playbooks if b.same_bar_rank is not None), None)
+            rule = None if book is None else book.same_bar_rank
+            if book is None or rule is None:
+                continue
+            legs = s.entry_legs if self._membership is None else self._membership(board.symbol, t)
+            if not s.auto or (legs is not None and book.playbook_id not in legs):
+                continue
+            span = interval(rule.timeframe)
+            secs = int(span.total_seconds())
+            stamp = int(t.timestamp())
+            early_min = None if book.early_entry is None else book.early_entry.minute
+            if stamp % secs == 0:
+                early, start = False, t - span
+            elif early_min is not None and (stamp % secs) == early_min * 60:
+                early, start = True, datetime.fromtimestamp(stamp - stamp % secs, tz=UTC)
+            else:
+                continue
+            inner = getattr(s.feed, "_inner", s.feed)
+            if getattr(s, "paused", False) or getattr(inner, "finished", False):
+                # 봉인 끝(자료가 창 끝보다 먼저 끝난 종목) · 멈춘 판은 이 시각에 걷지 않는다
+                # (`step()` 이 커서를 못 민다) — 줄에 세울 걸음이 없다.
+                stats["board_ended"] = stats.get("board_ended", 0) + 1
+                continue
+            rows = self._closed_at(board, rule.timeframe, t)
+            ref_at = start - span * rule.lookback_bars
+            i = bisect_right(rows, ref_at, key=lambda c: c.ts) - 1
+            ref = rows[i].close if i >= 0 and rows[i].ts == ref_at else None
+            if ref is not None:
+                stats["ref_window"] = stats.get("ref_window", 0) + 1
+            elif self._rank_refs is None:
+                # 받을 길이 없다(`allow_unknown_inputs` 로만 여기 온다) — 점수 없음으로 맨 뒤에
+                # 몰면 이름 순이 씨앗 차례를 덮는다. 차례에서 빼 씨앗 자리 그대로 둔다.
+                stats["no_ref_source"] = stats.get("no_ref_source", 0) + 1
+                continue
+            else:
+                ref = self._rank_refs(board.symbol, rule.timeframe, ref_at)
+                key = "ref_table" if ref is not None else "ref_missing"
+                stats[key] = stats.get(key, 0) + 1
+            if early:
+                frame = s.price_frame or s.step_frame
+                sub = self._closed_at(board, frame, t)
+                value = sub[-1].close if len(sub) and sub[-1].ts >= start else None
+            else:
+                value = rows[-1].close if len(rows) and rows[-1].ts == start else None
+            slots.append(k)
+            scores[board.symbol] = lookback_return(value, ref)
+        if len(slots) < 2:
+            return due
+        by_symbol = {due[k].symbol: due[k] for k in slots}
+        out = list(due)
+        for k, symbol in zip(slots, rank_order(scores), strict=True):
+            out[k] = by_symbol[symbol]
+        stats["ranked"] = stats.get("ranked", 0) + 1
+        if [b.symbol for b in out] != [b.symbol for b in due]:
+            stats["reordered"] = stats.get("reordered", 0) + 1
+        return out
+
+    @staticmethod
+    def _closed_at(board: ReplayBoard, frame: Timeframe, t: datetime) -> Sequence[Candle]:
+        """판 급전에서 시각 `t` 에 **닫힌** 봉까지 — 그 판이 `t` 로 걷기 **앞**에 읽는다 (T1165).
+
+        Args:
+            board: 이 시각에 걸을 판.
+            frame: 읽을 축.
+            t: 시계 시각(그 판이 곧 걸어갈 시각).
+
+        Returns:
+            `t` 까지 마감된 봉(`AsOfSequence` — 그 뒤 봉은 안 보인다).
+
+        Raises:
+            SealBreachError: 판 커서가 `t` 보다 한 걸음 넘게 뒤 — 이 판은 `t` 로 걷지 않으므로
+                `t` 의 봉은 그 판에게 미래다(걸음 결함).
+            KeyError: 판 급전에 그 축이 없다.
+
+        Note:
+            차례는 판 걸음(커서를 한 걸음 민 뒤 판정) 앞에 정해야 해서 그때 커서는 `t - 걸음` 이다.
+            시계는 이미 `t` 이고 이 판은 곧 `t` 로 걸으므로 `t` 에 닫힌 봉은 앞보기가 아니다 —
+            실계좌 러너도 방금 닫힌 봉을 받은 뒤 줄을 선다. 그래서 **한 걸음 안에서만** 커서를 잠깐
+            `t` 로 옮겨 읽고 되돌린다(`_between` 과 같은 꼴 · 봉인 검사는 `judged` 가 그대로 한다).
+        """
+        feed = board.session.feed
+        inner = getattr(feed, "_inner", feed)
+        saved = cast("datetime", inner.cursor)
+        if t <= saved:
+            return inner.judged(frame, at=t)
+        if t - saved > timedelta(minutes=board.minutes):
+            raise SealBreachError(
+                f"{board.symbol} 커서 {saved.isoformat()} 가 시계 {t.isoformat()} 보다 한 걸음"
+                f"({board.minutes} 분) 넘게 뒤다 — 이 판은 {t.isoformat()} 로 걷지 않는다"
+            )
+        inner._cursor = t  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            return inner.judged(frame, at=t)
+        finally:
+            inner._cursor = saved  # pyright: ignore[reportAttributeAccessIssue]
+
+    def _between(self, board: ReplayBoard, t: datetime) -> None:
+        """축 사이 정시 — 실계좌 러너의 봉 사이 시계와 같은 일만 한다 (T1060 · `FR_WALK=live`).
+
+        실계좌는 판 축(첫 다리 축) 마감에만 걷고, 그 사이 정시에는 잠그기 점검(`_hour_step` →
+        `Session.lock_check`) · 개장 점검 봉 더 싣기(`open_add_check`) · 짧은 축 다리의 진입
+        (`_keep_early_clock` → `step_early(sub_at)`)만 한다 — 청산 · 손절 판정 · 판 축 다리의
+        진입은 축 걸음에서만. 볼 것이 없으면(볼 보유 · 점검 봉 · 짧은 축 다리 없음) 안 한다.
+
+        봉인 급전은 커서까지의 봉만 내므로 그 시각까지 잠깐 커서를 옮겨 읽고 되돌린다 — 그 시각에
+        닫힌 봉만 본다(앞보기 아님 · 되감기 시계가 그 시각이다).
+        """
+        s = board.session
+        lock = s.lock_due()
+        add = s.open_add_due(t)
+        sub = interval(Timeframe.H1) < timedelta(minutes=board.minutes) and any(
+            interval(book.timeframe) < timedelta(minutes=board.minutes) for book in s.playbooks
+        )
+        if not (lock or add or sub):
+            return
+        feed = s.feed
+        inner = getattr(feed, "_inner", feed)
+        saved = cast("datetime", inner._cursor)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if t <= saved:
+            return
+        if self._membership is not None:
+            allowed = self._membership(board.symbol, t)
+            if s.entry_legs != allowed:
+                s.entry_legs = allowed
+        self._halt_if_exhausted(board, t)
+        self._inject_announcements(board, t)
+        self._inject_lock(board, t)
+        self._inject_venue(board, t)
+        inner._cursor = t  # pyright: ignore[reportAttributeAccessIssue]
+        try:
+            if lock:
+                s.lock_check(t)
+            if add:
+                s.open_add_check(t)
+            if sub:
+                s.step_early(t)
+        finally:
+            inner._cursor = saved  # pyright: ignore[reportAttributeAccessIssue]
+        self._after_step(board, t)
 
     def open_value(self) -> Decimal:
         """지금 열린 매매 전부의 평가 손익 — 코인 판(마지막 닫힌 봉 종가) + 엔진 다리 몫 (T971).
@@ -603,12 +984,34 @@ class FundReplay:
         stamps, rows = got
         board.session.announcements = tuple(rows[: bisect_right(stamps, t)])
 
+    def _inject_venue(self, board: ReplayBoard, t: datetime) -> None:
+        """그 판에 다른 거래소 15 분봉 열(`t` 까지 닫힌 봉 · 끝 `venue_bars` 개)을 넣는다 (T973).
+
+        실계좌 러너 `_inject_venue` → `VenueCache.get(symbol, venue_bars, now)` 와 같은 꼴이다:
+        마지막으로 닫힌 봉 = 시작 시각 ≤ `t` - 15 분. 열을 안 받았으면(`venue` None · 기본) 손대지
+        않는다 — 예전 재현과
+        같다. 받았는데 그 판 열이 없으면 None = 모름(그 다리 새 진입 0 · 실계좌의 못 받음과 같다).
+        """
+        if self._venue is None:
+            return
+        want = venue_bars_of(board.session.playbooks)
+        if not want:
+            return
+        full = self._venue.get(board.symbol)
+        board.session.venue_series = None if full is None else venue_window(full, t, want)
+
     def _inject_funding(self, t: datetime) -> None:
         """가장 최근 정산 요율을 `recent_funding` 으로 — 러너가 거래소 요율을 넣는 자리."""
         for board in self.boards:
             if not board.funding:
                 continue
-            k = bisect_right([at for at, _ in board.funding], t) - 1
+            # T1060 성능 — 정산 시각 열을 정시마다 판마다 새로 짓지 않는다(프로파일 1%) · 같은 열 ·
+            #   같은 bisect 라 값이 같다(열이 바뀌면 길이로 알아보고 다시 짓는다).
+            times = self._funding_times.get(id(board))
+            if times is None or len(times) != len(board.funding):
+                times = [at for at, _ in board.funding]
+                self._funding_times[id(board)] = times
+            k = bisect_right(times, t) - 1
             if k >= 0:
                 board.session.recent_funding = board.funding[k][1]
 
@@ -620,8 +1023,10 @@ class FundReplay:
             for rec in led.records:
                 if rec.outcome is not Outcome.OPEN:
                     continue
+                # T1060 — 잠그기로 판 계약의 증거금은 풀렸다(실계좌 격리 포지션과 같다).
+                sold = rec.locked_contracts
                 held += isolated_margin(
-                    board.contracts.get(rec.trade_id, 0),
+                    board.contracts.get(rec.trade_id, 0) - sold,
                     rec.entry,
                     board.spec.multiplier,
                     led.leverage,
@@ -762,6 +1167,43 @@ class FundReplay:
                     self._note(t, board, "add_dropped", tid, why)
                 rec = led.find(tid)
                 assert rec is not None
+            if rec.outcome is Outcome.OPEN and any(
+                part.contracts <= 0 and part.skipped is None for part in rec.locks
+            ):
+                # T1060 — 실계좌 `_apply_lock` 과 같다: 줄 차례대로 남은 처음 계약 x 선언 몫(내림)을
+                #   판다 · 1 계약이 안 되면 건너뛴 줄로(몫 0) · 판 뒤 몫 = 판 계약 ÷ 처음 계약.
+                #   체결가 = 점검 시각 종가(`price`).
+                base = board.contracts.get(tid, 0)
+                parts = list(rec.locks)
+                sold = 0
+                for k, part in enumerate(parts):
+                    if part.contracts > 0:
+                        sold += part.contracts
+                        continue
+                    if part.skipped is not None:
+                        continue
+                    n_lock = int(
+                        (Decimal(base - sold) * part.share).to_integral_value(rounding=ROUND_FLOOR)
+                    )
+                    if n_lock > 0 and base > 0:
+                        parts[k] = dc_replace(
+                            part,
+                            sent=True,
+                            contracts=n_lock,
+                            fill=part.price,
+                            frac=Decimal(n_lock) / Decimal(base),
+                        )
+                        sold += n_lock
+                        self._note(t, board, "lock", tid, f"{part.rule} {n_lock} @ {part.price}")
+                    else:
+                        parts[k] = dc_replace(part, frac=Decimal(0), skipped="small")
+                        board.session.funnel[f"lock:{part.rule}:small"] = (
+                            board.session.funnel.get(f"lock:{part.rule}:small", 0) + 1
+                        )
+                        self._note(t, board, "lock_undone", tid, f"{part.rule} 남은 {base - sold}")
+                led.replace(dc_replace(rec, locks=tuple(parts)))
+                rec = led.find(tid)
+                assert rec is not None
             if (
                 rec.closed_at is not None
                 and rec.exit_price is not None
@@ -776,6 +1218,28 @@ class FundReplay:
                 closed_any = True
         if closed_any:
             self.coordinator.tick()
+
+
+def venue_window(full: VenueSeries, t: datetime, count: int) -> VenueSeries:
+    """시각 `t` 에 마지막으로 닫힌 봉(시작 ≤ `t` - 봉 길이)까지의 끝 `count` 봉 (T973 재현).
+
+    `full.until(t_ms - frame_ms).tail(count)` 와 같은 열이다 — 뒤에서 한 칸씩 걷지 않고 bisect 로
+    자른다(긴 재현에서 판마다 15 분마다 부른다).
+    """
+    edge = int(t.timestamp() * 1000) - full.frame_ms
+    end = bisect_right(full.ts, edge)
+    start = max(0, end - count)
+    return VenueSeries(
+        symbol=full.symbol,
+        frame_ms=full.frame_ms,
+        ts=full.ts[start:end],
+        open=full.open[start:end],
+        high=full.high[start:end],
+        low=full.low[start:end],
+        close=full.close[start:end],
+        volume=full.volume[start:end],
+        taker_buy=full.taker_buy[start:end],
+    )
 
 
 def utc_hour(moment: datetime) -> datetime:

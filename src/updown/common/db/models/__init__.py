@@ -26,6 +26,7 @@ from updown.common.db.models.market import (
     CandleQualityIssue,
     MarketBreadthDay,
     MarketDailyClose,
+    MarketFundingSettle,
 )
 from updown.common.db.models.master import Instrument
 from updown.common.db.models.ops import (
@@ -59,6 +60,7 @@ __all__ = [
     "Instrument",
     "MarketBreadthDay",
     "MarketDailyClose",
+    "MarketFundingSettle",
     "MarketGrantRow",
     "PlaybookGrantRow",
     "RoleCollection",

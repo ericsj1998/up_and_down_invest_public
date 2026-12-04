@@ -46,10 +46,20 @@ import structlog
 
 from updown.analysis.detectors.registry import SetupRegistry
 from updown.analysis.detectors.rules import load_rules
+from updown.analysis.indicators.market_lock import floor_hours, funding_ranks, normalized_rows
 from updown.analysis.indicators.reference import RefNeeds, btc_vol_pct_series, reference_regime
 from updown.analysis.indicators.reference import btc_daily_vol as btc_daily_vol
 from updown.analysis.indicators.reference import needs_of as ref_needs_of
-from updown.analysis.playbook.types import BreadthDays, RefVolPct
+from updown.analysis.playbook.types import (
+    BreadthDays,
+    CoinFundingLock,
+    CoinLock,
+    CoinRsiLock,
+    FundingRankRule,
+    MarketLock,
+    OpenBarAdd,
+    RefVolPct,
+)
 from updown.common.costs import DEFAULT_CONFIG_PATH, load_cost_table
 from updown.common.db.models.enums import LogLevel
 from updown.common.domain.announcement import Announcement
@@ -74,13 +84,14 @@ from updown.common.domain.session import (
     load_calendar,
 )
 from updown.common.logging.setup import get_logger
+from updown.decision.rank_order import lookback_return
 from updown.decision.risk.merged_liquidation import MergedLeg, check_merged_liquidation
 from updown.decision.risk.policy import funding_shortfall
 from updown.decision.risk.policy import load_settings as load_risk_settings
 from updown.decision.sizing import MAINTENANCE_MARGIN
 from updown.marketdata.adapter import BrokerAdapter, QuoteAdapter, RequestCounting
 from updown.marketdata.ingest.timeframes import interval_seconds
-from updown.marketdata.provider import venue_flow_source
+from updown.marketdata.provider import universe_source, venue_flow_source
 from updown.marketdata.shared_read import shared as shared_read
 from updown.marketdata.stream import CandleStream
 from updown.orchestration import leg_engines
@@ -88,6 +99,7 @@ from updown.orchestration.leftovers import held_size, sweep
 from updown.orchestration.liquidity import probe_book
 from updown.orchestration.playbook_run import TF_LADDER
 from updown.orchestration.walkforward import pending as pending_mod
+from updown.orchestration.walkforward import rank_turn
 from updown.orchestration.walkforward.funding import attribute_funding
 from updown.orchestration.walkforward.ledger import (
     Actor,
@@ -95,11 +107,13 @@ from updown.orchestration.walkforward.ledger import (
     Funding,
     HalfBy,
     Ledger,
+    LockPart,
     Outcome,
     TradeRecord,
     contract_adjust_of,
     new_trade_id,
     plan_fault,
+    stop_outcome,
 )
 from updown.orchestration.walkforward.live_feed import LiveFeed
 from updown.orchestration.walkforward.live_filler import LiveFiller, Want
@@ -119,6 +133,8 @@ from updown.orchestration.walkforward.order_mapping import (
     gate_text,
     has_real_target,
     limit_entry_order,
+    lock_kind,
+    lock_order,
     order_key,
     resize_order,
     rounding_drift_pct,
@@ -1065,6 +1081,161 @@ def set_announcement_reader(reader: AnnouncementReader | None) -> None:
     _announce_reader = reader
 
 
+FundingRowsReader = Callable[
+    [str, datetime, datetime],
+    Awaitable[Sequence[tuple[datetime, Decimal | None, int]] | None],
+]
+"""`(표 열쇠, 시작, 끝) → 정산 가운데값 줄` — 표를 못 읽으면 None (T1060 · 앱이 읽개를 꽂는다)."""
+
+_funding_reader: FundingRowsReader | None = None
+_LockKey = tuple[str, int, int, int, int]
+_LOCK_RANKS: dict[
+    _LockKey, tuple[datetime | None, tuple[tuple[datetime, Decimal | None], ...]]
+] = {}
+"""펀딩 순위 정의 → (가장 새 정산 · 순위 열) — 같은 프로세스의 판들이 정산마다 한 번만 낸다."""
+_LOCK_MISS: dict[_LockKey, float] = {}
+"""가장 새 정산 줄을 못 찾은 때(monotonic) — `LOCK_RANKS_MISS_S` 동안 DB 에 다시 안 묻는다."""
+_LOCK_GUARDS: dict[_LockKey, asyncio.Lock] = {}
+
+
+def set_funding_rows_reader(reader: FundingRowsReader | None) -> None:
+    """정산 펀딩 가운데값 줄을 읽는 길을 꽂는다 — 프로세스에 하나(앱이 뜰 때 한 번 · T1060).
+
+    Args:
+        reader: 읽개. None 이면 순위를 모르는 것으로 돈다(그 선언의 보유는 확정하지 않는다).
+
+    Note:
+        줄은 엔진 작업(`funding_settles`)이 쓰고 러너는 읽기만 한다. 읽개가 바뀌면 기억도 버린다.
+    """
+    global _funding_reader
+    _funding_reader = reader
+    _LOCK_RANKS.clear()
+    _LOCK_MISS.clear()
+    _LOCK_GUARDS.clear()
+
+
+async def lock_ranks_now(
+    rule: FundingRankRule, now: datetime
+) -> tuple[tuple[datetime, Decimal | None], ...] | None:
+    """최근 며칠의 시장 펀딩 순위 열 — **같은 프로세스의 판들이 정산마다 한 번만 낸다** (T1060).
+
+    Args:
+        rule: 순위 정의.
+        now: 지금(UTC).
+
+    Returns:
+        `(정산 시각, 순위)` 오름차순(`LOCK_RANK_DAYS` 일). 읽개가 없거나 못 읽으면 None(모름).
+
+    Note:
+        가장 새 정산(`now` 가 든 격자 칸)의 줄이 아직 없으면(작업이 정산 뒤 몇 분 걸려 적는다) 있는
+        열을 돌려주고 `LOCK_RANKS_MISS_S` 동안 다시 안 묻는다 — 그 정산을 묻는 점검만 모름이 된다
+        (세션이 센다 · 러너가 잠깐 뒤 다시 본다). 줄은 고쳐지지 않으므로 오래 기억해도 값이 같다.
+    """
+    key: _LockKey = (
+        rule.table_market,
+        rule.min_symbols,
+        rule.avg,
+        rule.window_days,
+        rule.min_history,
+    )
+    want = floor_hours(now, rule.settle_hours)
+    held = _LOCK_RANKS.get(key)
+    if held is not None and held[0] == want:
+        return held[1]
+    missed = _LOCK_MISS.get(key)
+    if held is not None and missed is not None and time.monotonic() - missed < LOCK_RANKS_MISS_S:
+        return held[1]
+    reader = _funding_reader
+    if reader is None:
+        return None
+    guard = _LOCK_GUARDS.setdefault(key, asyncio.Lock())
+    async with guard:
+        held = _LOCK_RANKS.get(key)
+        if held is not None and held[0] == want:
+            return held[1]
+        start = now - timedelta(days=rule.window_days + LOCK_RANK_DAYS + 2)
+        rows = await reader(rule.table_market, start, now)
+        if rows is None:
+            return None if held is None else held[1]
+        ranks = tuple(
+            funding_ranks(
+                [(at, median, count) for at, median, count in rows if median is not None],
+                rule,
+                since=now - timedelta(days=LOCK_RANK_DAYS),
+            )
+        )
+        latest = ranks[-1][0] if ranks else None
+        _LOCK_RANKS[key] = (latest, ranks)
+        if latest == want:
+            _LOCK_MISS.pop(key, None)
+        else:
+            _LOCK_MISS[key] = time.monotonic()
+        return ranks
+
+
+COIN_FUNDING_PAD_HOURS = 24
+"""코인 펀딩을 받을 때 평균 창 앞으로 더 받는 시간 — 첫 정산의 간격(앞 정산과의 차)을 셀 줄."""
+COIN_FUNDING_MISS_S = 60.0
+"""코인 펀딩을 못 받았을 때(빈 열 · 그 시각 정산이 아직 없음) 같은 점검을 다시 묻기까지."""
+_COIN_FUNDING: dict[tuple[str, str, datetime], tuple[tuple[datetime, Decimal], ...]] = {}
+_COIN_FUNDING_MISS: dict[tuple[str, str, datetime], float] = {}
+_COIN_FUNDING_MAX = 512
+
+
+def binance_symbol(symbol: str) -> str:
+    """Gate 이름 → 바이낸스 USDT-M 이름(`1000BONK_USDT` → `1000BONKUSDT` · 없는 짝은 빈 열)."""
+    return symbol.replace("_", "").upper()
+
+
+async def coin_funding_now(
+    source: str, symbol: str, at: datetime, hours: int
+) -> tuple[tuple[datetime, Decimal], ...] | None:
+    """그 코인의 최근 정산 펀딩(간격으로 맞춘 %) — **(코인 · 점검 시각)마다 한 번** (T1060).
+
+    Args:
+        source: 원천 거래소(선언 `CoinFundingLock.fund_source` · 지금은 바이낸스 공개 자료만).
+        symbol: 판 종목 이름(Gate).
+        at: 점검 시각(정시).
+        hours: `at` 앞으로 받을 시간.
+
+    Returns:
+        `(정산 시각, % / 8h)` 오름차순. 못 받았거나 · 빈 열이거나 · 그 코인의 다음 정산 시각이 `at`
+        이하인데 아직 안 왔으면(정산 직후 · 원천이 몇 분 늦게 낸다) None = 모름 —
+        `COIN_FUNDING_MISS_S` 동안 다시 안 묻는다(러너가 잠깐 뒤 그 점검을 다시 본다).
+
+    Raises:
+        ValueError: 모르는 원천.
+    """
+    if source != "BINANCE":
+        raise ValueError(f"코인 펀딩 원천 {source!r} 을 모른다(BINANCE 만)")
+    key = (source, symbol, at)
+    held = _COIN_FUNDING.get(key)
+    if held is not None:
+        return held
+    missed = _COIN_FUNDING_MISS.get(key)
+    if missed is not None and time.monotonic() - missed < COIN_FUNDING_MISS_S:
+        return None
+    reader = universe_source(pace_s=0.0)
+    try:
+        raw = await reader.funding_history(binance_symbol(symbol), at - timedelta(hours=hours), at)
+    finally:
+        await reader.aclose()
+    rows = normalized_rows(raw)
+    if len(rows) >= 2:
+        gap = rows[-1][0] - rows[-2][0]
+        if gap > timedelta(0) and rows[-1][0] + gap <= at:
+            rows = ()  # 그 코인의 다음 정산이 이미 지났는데 원천에 아직 없다 — 모름
+    if not rows:
+        _COIN_FUNDING_MISS[key] = time.monotonic()
+        return None
+    if len(_COIN_FUNDING) >= _COIN_FUNDING_MAX:
+        _COIN_FUNDING.clear()
+        _COIN_FUNDING_MISS.clear()
+    _COIN_FUNDING[key] = rows
+    _COIN_FUNDING_MISS.pop(key, None)
+    return rows
+
+
 _releases: tuple[float, ReleaseSchedule] | None = None
 
 
@@ -1167,17 +1338,25 @@ async def market_day_values(
     return None
 
 
-async def ref_rows(quotes: Any, ref: Instrument, bars: int, end: datetime) -> Sequence[Candle]:
-    """기준 종목의 4H 봉 — **같은 프로세스의 판들이 한 번만 받는다** (T852 E1).
+async def ref_rows(
+    quotes: Any,
+    ref: Instrument,
+    bars: int,
+    end: datetime,
+    *,
+    frame: Timeframe = Timeframe.H4,
+) -> Sequence[Candle]:
+    """기준 종목의 봉 — **같은 프로세스의 판들이 한 번만 받는다** (T852 E1).
 
     Args:
         quotes: 조회 어댑터.
         ref: 기준 종목(BTC 무기한).
         bars: 필요한 봉 수(끝에서부터).
         end: 지금 시각(UTC).
+        frame: 봉 축 — 기본 4H(국면값). 시장 일부 확정(T1060)은 1H 를 받는다.
 
     Returns:
-        `end - bars x 4h` 이후의 봉들(진행 중 봉 포함 — 부르는 쪽이 마감 봉만 고른다).
+        `end - bars x 축` 이후의 봉들(진행 중 봉 포함 — 부르는 쪽이 마감 봉만 고른다).
 
     Note:
         🔴 판 58 개가 4H 마감마다 **같은 요청**을 따로 보냈다. 공개 조회는 프로세스에 클라이언트
@@ -1199,13 +1378,15 @@ async def ref_rows(quotes: Any, ref: Instrument, bars: int, end: datetime) -> Se
         판정했다. 같은 조회를 기다리면 그 성질이 그대로다: 실패하면 기다리던 판이 **같은
         순간에** 실패를 받는다. 실패는 기억하지 않는다 — 그 뒤에 오는 판은 새로 묻는다.
     """
-    start = end - REF_SPAN * bars
+    span = REF_SPAN if frame is Timeframe.H4 else timedelta(seconds=interval_seconds(frame))
+    start = end - span * bars
     key = getattr(quotes, "quote_share_key", None)
     if not isinstance(key, str) or not key:
-        return cast("Sequence[Candle]", await quotes.get_candles(ref, Timeframe.H4, start, end))
-    seconds = int(REF_SPAN.total_seconds())
+        return cast("Sequence[Candle]", await quotes.get_candles(ref, frame, start, end))
+    seconds = int(span.total_seconds())
     edge = datetime.fromtimestamp(int(end.timestamp()) // seconds * seconds, tz=UTC)
-    name = f"{key}:{ref.symbol}"
+    # 4H 는 예전 이름 그대로(같은 기억을 나눠 쓴다) · 다른 축은 축 이름을 붙여 따로 든다.
+    name = f"{key}:{ref.symbol}" if frame is Timeframe.H4 else f"{key}:{ref.symbol}:{frame.value}"
     held = _REF_ROWS.get(name)
     if held is not None and held[0] == edge and held[1] >= bars:
         return [item for item in held[2] if item.ts >= start]
@@ -1213,11 +1394,9 @@ async def ref_rows(quotes: Any, ref: Instrument, bars: int, end: datetime) -> Se
     if flight is None or flight[0] != edge or flight[1] < bars or flight[2].done():
 
         async def fetch() -> list[Candle]:
-            rows = list(
-                cast("Sequence[Candle]", await quotes.get_candles(ref, Timeframe.H4, start, end))
-            )
-            newest = max((item.ts for item in rows if item.ts + REF_SPAN <= end), default=None)
-            if newest == edge - REF_SPAN:
+            rows = list(cast("Sequence[Candle]", await quotes.get_candles(ref, frame, start, end)))
+            newest = max((item.ts for item in rows if item.ts + span <= end), default=None)
+            if newest == edge - span:
                 _REF_ROWS[name] = (edge, bars, rows)
             return rows
 
@@ -1260,7 +1439,7 @@ def exchange_outcome(
     if liquidated and not gained:
         return Outcome.LIQUIDATED
     if cause == "stop":
-        return Outcome.HALF_BREAKEVEN if held.half_at is not None else Outcome.STOP_LOSS
+        return stop_outcome(held)  # T1060 — 시장 일부 확정 뒤 손절은 그냥 손절이다
     if cause == "target":
         return Outcome.TAKE_PROFIT
     return Outcome.TAKE_PROFIT if gained else Outcome.STOP_LOSS
@@ -1310,6 +1489,24 @@ ADD_STALE = timedelta(minutes=30)
 
 확인 봉 종가에 산다는 규칙이다 — 조회 실패로 한참 뒤에 사면 측정한 매매가 아니다.
 걸음은 5분마다라 30분이면 여섯 번 다시 해 본 셈이다."""
+
+LOCK_RANK_DAYS = 3
+"""시장 일부 확정(T1060) — 세션에 넣는 펀딩 순위 열의 일수(앞 점검 · 지금 점검을 덮는다)."""
+LOCK_RANKS_MISS_S = 15.0
+"""가장 새 정산 줄을 못 찾으면 이 초 동안 DB 에 다시 안 묻는다(판 · 다시 보기마다 안 묻게)."""
+LOCK_RETRY_S = 20.0
+"""입력을 몰라 못 본 일부 확정 점검을 다시 거는 간격(초)."""
+LOCK_RETRY_WINDOW_S = 900.0
+"""못 본 점검을 다시 거는 시간(초) — 정산 펀딩 작업이 새 정산을 적는 데 몇 분(심볼마다 한 번 · 약
+6 분) 걸리므로 그보다 넉넉히. 지나면 그 점검은 모름으로 끝낸다(`Session.lock_give_up`)."""
+LOCK_SETTLE_S = 3.0
+"""점검 시각이 지난 뒤 5 분봉 마감이 거래소에 반영되기를 기다리는 초(봉 사이 점검 시계)."""
+LOCK_GIVE_UP_TRIES = 5
+"""일부 확정 주문이 체결 0 으로 이만큼 끝나면 원장의 확정을 되돌린다(거래소와 갈리지 않게)."""
+LOCK_REF_TRIES = 3
+"""기준(BTC) 1H 봉이 방금 닫힌 봉까지 안 왔을 때 다시 받아 보는 횟수."""
+LOCK_REF_WAIT = 2.0
+"""그 사이 쉬는 초."""
 
 
 def add_pnl_of(record: TradeRecord, multiplier: Decimal) -> Decimal | None:
@@ -1838,6 +2035,14 @@ class LiveRunner:
         self._add_retry_at: float | None = None
         """일시적 까닭으로 미룬 불타기를 감시 루프가 다시 실어 볼 monotonic 시각 — 없으면 None
         (`_defer_add` · `_retry_deferred_adds`)."""
+        self._lock_retry_at: float | None = None
+        """못 끝낸 시장 일부 확정(T1060)을 감시 루프가 다시 내 볼 monotonic 시각 — 없으면 None
+        (`_defer_lock` · `_retry_deferred_locks`)."""
+        self._lock_tries: dict[tuple[str, int], int] = {}
+        """시장 일부 확정 주문이 체결 0 으로 끝난 횟수(매매별) — 한도면 원장을 되돌린다."""
+        self._lock_sent_mono: dict[tuple[str, int], float] = {}
+        """시장 일부 확정 주문을 보낸 monotonic 시각(매매별) — `SHARE_FRESH_S` 안이면 이력에 아직
+        없을 수 있어 다시 보내지 않는다(규칙 #6)."""
         self._share_stop_ids: dict[str, str] = {}
         """몫 모드(T320 P3)에서 몫(매매 id)마다 걸린 조건부 손절 id — 발동 기록을 몫에 잇는 열쇠."""
         self._share_misses: dict[str, int] = {}
@@ -3002,6 +3207,9 @@ class LiveRunner:
             asyncio.create_task(self._chase_trigger(), name="live-trigger"),
             # ⭐ 소켓의 마감 알림이 안 와도 그 봉을 판정한다 (2026-11-25 · `CLOSE_CLOCK_GRACE_S`).
             asyncio.create_task(self._keep_close_clock(), name="live-close"),
+            # ⭐ T1060 — 시장 일부 확정 · 개장 점검 봉 더 싣기를 선언한 판만 걷는 축 사이 정시에
+            #    깨고(볼 보유가 있을 때만) 못 본 확정 점검을 다시 본다.
+            asyncio.create_task(self._keep_hour_clock(), name="live-hour"),
         ]
         for task in helpers:
             task.add_done_callback(self._helper_done)
@@ -5019,6 +5227,7 @@ class LiveRunner:
             try:
                 await self._retry_stale_share_exits()
                 await self._retry_deferred_adds()
+                await self._retry_deferred_locks()
                 await self._watch_exits_once()
                 rounds += 1
                 if rounds % 12 == 0 and not self._stepping.locked():
@@ -6339,15 +6548,125 @@ class LiveRunner:
             #    그 봉의 청산 · 진입 판정이 빠질 수 있었다.
             self._early_step = early
             self._sub_at = sub_at if early else None
+            # ⭐ T1162 ⑥ — 같은 신호 봉 진입 차례(`same_bar_rank`)를 선언한 판은 그 봉의 다른 판과
+            #    줄을 서서 수익 작은 종목부터 걷는다. 차례는 주문까지 보낸 뒤(`place`) 넘긴다.
+            self._rank_release = await self._rank_turn(early=early, sub_at=sub_at)
             try:
                 await self._walk_once()
             finally:
+                self._end_rank_turn()
                 self._early_step = False
                 self._sub_at = None
                 # 걸음이 뒤쪽(대조·감사·저장)에서 터져도 앞쪽에서 닫은 기록은 닫힌 것이다 —
                 # 훅은 finally 에서 본다 (배포 전 검토 2026-09-22).
                 _notice_closes(self, before)
         return not self._step_deferred
+
+    _rank_release: Callable[[], None] | None = None
+    """T1162 ⑥ — 이번 걸음이 선 줄의 차례 넘김(없으면 None)."""
+    _rank_refs: dict[datetime, Decimal | None] | None = None
+    """T1162 ⑥ — 앞 N 봉 봉 종가 기억(판마다 · 처음 쓸 때 만든다)."""
+
+    def _end_rank_turn(self) -> None:
+        """줄 차례를 넘긴다 — 여러 번 불러도 한 번만 일한다."""
+        release, self._rank_release = self._rank_release, None
+        if release is not None:
+            release()
+
+    async def _rank_turn(
+        self, *, early: bool, sub_at: datetime | None
+    ) -> Callable[[], None] | None:
+        """같은 신호 봉 진입 차례에 줄을 선다 (T1162 ⑥ · 선언 `same_bar_rank`).
+
+        Args:
+            early: 조기 진입 걸음(정해진 분)인가.
+            sub_at: 봉 사이 짧은 축 걸음이면 그 시각. 짧은 축만의 걸음(:15 · :45)은 줄에 안 서고,
+                조기 분과 겹친 걸음(:30)은 조기 줄에 선다 — `step_early(sub_at)` 이 그 걸음에서
+                조기 진입도 본다.
+
+        Returns:
+            차례 넘김 함수. 선언이 없거나 · 자격이 없거나 · 신호 봉 마감 · 조기 걸음이 아니면 None.
+
+        Note:
+            🔴 T1165 — 예전에는 `sub_at` 이 있으면 조기 걸음이어도 줄에 안 섰다. 15 분 다리를
+            실은 판(BTC · ETH)은 :30 에 조기 + 짧은 축 걸음을 한 번에 걸어,
+            자격(`set_member`)은 적고 줄에는 안 와 같은 :30 줄의 다른 판이 늘 `wait_s` 를 다
+            기다렸고(`waited_out`), 그 두 판의 조기 진입은 차례 없이 먼저 걸었다(재현 · 연구는
+            그 둘도 조기 줄에 세운다).
+
+            점수 = 신호 봉 값 ÷ 앞 `lookback_bars` 봉의 봉 종가 - 1(결정 층 `lookback_return`) ·
+            마감 걸음은 방금 닫힌 신호 봉 종가 · 조기 걸음은 그 봉의 지금 값(웹소켓 진행 봉). 앞 봉
+            종가는 급전 창(800 봉) 밖이라 REST 로 그 봉 하나를 받아 둔다(판마다 신호 봉당 한 번 ·
+            3 초 안 · 못 받으면 점수 없음 = 맨 뒤 · 연구의 "점수 없는 줄"). 어떤 실패도 걸음을
+            막지 않는다(줄 없이 걷는다).
+        """
+        try:
+            book = next((b for b in self._session.playbooks if b.same_bar_rank is not None), None)
+            rule = None if book is None else book.same_bar_rank
+            if book is None or rule is None:
+                return None
+            account = self.instrument.market.value
+            legs = self._session.entry_legs
+            eligible = bool(self._session.auto) and (legs is None or book.playbook_id in legs)
+            rank_turn.set_member(account, self.instrument.symbol, eligible)
+            if not eligible or (sub_at is not None and not early) or self.entry != rule.timeframe:
+                return None
+            secs = interval_seconds(rule.timeframe)
+            now = datetime.now(UTC)
+            top = datetime.fromtimestamp(int(now.timestamp()) // secs * secs, tz=UTC)
+            start = top if early else top - timedelta(seconds=secs)
+            if early:
+                forming = self._feed.pending(rule.timeframe)
+                value = None if forming is None or forming.ts != start else forming.close
+            else:
+                rows = self._feed.judged(rule.timeframe)
+                value = rows[-1].close if rows and rows[-1].ts == start else None
+            ref = await self._rank_ref(start - timedelta(seconds=secs * rule.lookback_bars))
+            score = lookback_return(value, ref)
+            key = f"{start.isoformat()}|{'early' if early else 'close'}"
+            release = await rank_turn.take_turn(
+                account, key, self.instrument.symbol, score, wait_s=float(rule.wait_s)
+            )
+            self._log.info(
+                "live_rank_turn",
+                payload={
+                    "key": key,
+                    "score": None if score is None else str(score),
+                    "expected": rank_turn.expected(account),
+                },
+            )
+            return release
+        except Exception as exc:  # 줄은 차례만 정한다 — 실패가 걸음을 막지 않는다
+            self._log.warning("live_rank_turn_failed", payload={"error": str(exc)[:200]})
+            return None
+
+    async def _rank_ref(self, at: datetime) -> Decimal | None:
+        """앞 N 봉 봉 종가(시작 = `at`) — 판마다 기억 · REST 한 번(3 초)."""
+        cache = self._rank_refs
+        if cache is None:
+            cache = {}
+            self._rank_refs = cache
+        if at in cache:
+            return cache[at]
+        frame = Timeframe.H1
+        for book in self._session.playbooks:
+            if book.same_bar_rank is not None:
+                frame = book.same_bar_rank.timeframe
+        span = timedelta(seconds=interval_seconds(frame))
+        try:
+            rows = await asyncio.wait_for(
+                self._quotes.get_candles(self.instrument, frame, at, at + span), 3.0
+            )
+        except Exception as exc:
+            self._log.warning(
+                "live_rank_ref_unread", payload={"at": at.isoformat(), "error": str(exc)[:120]}
+            )
+            return None  # 기억하지 않는다 — 다음 신호 봉에 다시 묻는다
+        got = next((c.close for c in rows if c.ts == at), None)
+        cache[at] = got
+        while len(cache) > 64:
+            cache.pop(next(iter(cache)))
+        return got
 
     async def _step_this_bar(self) -> None:
         """이 봉을 판정한다 — 겹쳐 건너뛰었거나 미뤘으면 **잠깐 뒤 다시** (T852 D7).
@@ -6722,6 +7041,7 @@ class LiveRunner:
         await self._inject_market_values()
         await self._inject_venue()
         await self._inject_announcements()
+        await self._inject_market_lock(datetime.now(UTC))
         before = next(
             (item for item in self._session.ledger.records if item.outcome is Outcome.OPEN),
             None,
@@ -6793,6 +7113,7 @@ class LiveRunner:
         if waiting:
             self._void_conflicting_entries(waiting, reverting=False)
         await self._stage("place", self._place(), faults)
+        self._end_rank_turn()  # T1162 ⑥ — 진입 주문을 보냈으면 다음 판에 차례를 넘긴다
         # 🔴 **부탁받은 지정가를 보낸다** (T19 ⑤). 판정 뒤라야 이 걸음에서 새로 생긴
         #    부탁까지 나간다.
         await self._stage("pump_orders", self._pump_orders(), faults)
@@ -6809,6 +7130,8 @@ class LiveRunner:
         await self._stage("resize_stop", self._resize_stop(), faults)
         # 🔴 **원장이 반익했으면 거래소에서도 던다** (사고 ③-b).
         await self._stage("apply_half", self._apply_half(), faults)
+        # ⭐ T1060 — 시장 일부 확정을 거래소로 옮긴다(리스크를 줄이는 쪽 · 앞 단계 실패와 무관).
+        await self._stage("apply_lock", self._apply_lock(), faults)
         # 🔴 **못 건 익절을 다시 건다.** 안 하면 포지션은 열려 있는데 목표에 닿아도
         #    아무 일이 안 일어난다.
         await self._stage("retry_ladders", self._retry_ladders(), faults)
@@ -9220,14 +9543,7 @@ class LiveRunner:
                     "live_market_values_unreadable", payload={"error": str(exc)[:140]}
                 )
             self._session.brake_release_breadth = None if freed is None else freed[0]
-        if any(b.open_bar_add is not None for b in self._session.playbooks):
-            # T1045 — 다른 시장 개장 시각(점검 봉)을 읽는 달력(설정 파일 · 미리 정해진 사실).
-            # 못 읽으면 None = 모름 → 세션이 더 싣지 않는다(리스크 증가 행동 · #8-1).
-            try:
-                self._session.event_calendar = event_calendar_now()
-            except SessionConfigError as exc:
-                self._session.event_calendar = None
-                self._log.warning("live_calendar_unreadable", payload={"error": str(exc)[:140]})
+        self._inject_event_calendar()
         await self._inject_ranked_breadth(now)
         rule = washed_rule_of(self._session.playbooks)
         if rule is None:
@@ -9242,6 +9558,22 @@ class LiveRunner:
             self._session.market_lag_ret = None
             return
         self._session.market_breadth, self._session.market_lag_ret = got
+
+    def _inject_event_calendar(self) -> None:
+        """다른 시장 개장 시각(점검 봉)을 읽는 달력을 세션에 넣는다 — 더 싣기를 선언한 판만 (T1045).
+
+        Note:
+            설정 파일 · 미리 정해진 사실이라 같은 프로세스의 판들이 한 번만 읽는다
+            (`event_calendar_now`). 못 읽으면 None = 모름 → 세션이 더 싣지 않는다(리스크 증가
+            행동 · #8-1). 걷기와 봉 사이 정시 시계(`_keep_hour_clock`)가 같이 부른다.
+        """
+        if not any(b.open_bar_add is not None for b in self._session.playbooks):
+            return
+        try:
+            self._session.event_calendar = event_calendar_now()
+        except SessionConfigError as exc:
+            self._session.event_calendar = None
+            self._log.warning("live_calendar_unreadable", payload={"error": str(exc)[:140]})
 
     async def _inject_ranked_breadth(self, now: datetime) -> None:
         """순위 폭 줄(최근 며칠 · `ranked_days`)을 세션에 넣는다 — 선언한 판만 (T1045).
@@ -9920,6 +10252,642 @@ class LiveRunner:
             await self._note_order(
                 held.trade_id, role="신호반익", status="rejected", error=str(exc)[:180]
             )
+
+    # ── 잠그기(시장 · 코인 상태 일부 확정 · T1060) ───────────────────────────────────────────
+    #
+    # 세션이 잠그기 줄(`TradeRecord.locks`)에 "남은 처음 계약의 몫을 이 시각 종가에 확정" 을 적으면
+    # 러너가 그 몫만 줄이기 전용 시장가로 판다 — 줄 차례대로(앞 줄이 끝나야 다음 줄 · 남은 계약으로
+    # 다음 몫을 셈한다). 계약 = 그때 남은 처음 계약 x 선언 몫(내림) · 1 계약이 안 되면 그 줄을
+    # 건너뛴 줄로(`lock:<이름>:small` 로 셈). 판 뒤 몫(`frac`)은 판 계약 ÷ 처음 계약으로 고쳐
+    # 적는다(원장 손익 = 거래소 손익). 몫 모드면 그 몫의 손절 · 목표 주문 크기가 걸음 꼬리의
+    # 손절 점검(`_guard_stop`) · 목표 점검(`_ensure_share_targets`)에서 남은 크기로 다시 걸린다.
+    # 순서: 보낸다고 먼저 적고(`sent`) → 보내고 → 체결 계약 · 평단을 그 줄에 붙인다. 응답을 못
+    # 받았으면 다음 번에 거래소 이력을 먼저 본다(#6 · 이름 = `{뿌리}:lock{줄}:{시도}`).
+    # 🔴 리스크를 줄이는 행동이라 늦어도 버리지 않는다(규칙 #8-1). 포지션이 이미 없거나 거듭 체결
+    #    0 이면 그 줄을 건너뛴 줄로 적는다(몫 0 · 원장 손익 = 거래소 손익).
+
+    async def _inject_market_lock(self, now: datetime, at: datetime | None = None) -> None:
+        """잠그기의 바깥 값을 세션에 넣는다 — 선언한 판 · 볼 보유가 있을 때만 (T1060).
+
+        Args:
+            now: 지금(UTC).
+            at: 점검 시각(봉 사이 점검 · 다시 보기는 그 시각) — 없으면 `now` 를 정시로 내린 시각.
+
+        Note:
+            시장 잠그기: 시장 펀딩 순위(엔진 작업이 적은 정산 줄 · 같은 프로세스의 판들이 정산마다
+            한 번만 · `lock_ranks_now`) · 기준 BTC 1H 종가(판들이 한 번만 · `ref_rows`).
+            코인 펀딩 잠그기: 그 코인 정산 펀딩(공개 원천 · `coin_funding_now`) — 가격 쪽이 켜질 수
+            있을 때만 묻는다(`Session.coin_funding_wanted` · 호출량). 볼 보유가 없으면
+            (`Session.lock_due` 거짓) 아무것도 안 받는다(호출량 0). 🔴 못 받은 값은 비운다 = 모름 →
+            세션이 그 점검을 확정하지 않고 세며 러너가 잠깐 뒤 다시 본다(`_keep_hour_clock`).
+        """
+        locks: dict[str, MarketLock] = {
+            rule.funding.table_market: rule
+            for book in self._session.playbooks
+            if (rule := cast("MarketLock | None", getattr(book, "market_lock", None))) is not None
+        }
+        coins = [
+            rule
+            for book in self._session.playbooks
+            for rule in cast("tuple[CoinLock, ...]", getattr(book, "coin_locks", ()) or ())
+            if isinstance(rule, CoinFundingLock)
+        ]
+        if not locks and not any(
+            getattr(book, "coin_locks", ()) or () for book in self._session.playbooks
+        ):
+            return
+        self._session.lock_retry = True
+        if not self._session.lock_due():
+            return
+        if locks:
+            await self._inject_lock_market(locks, now)
+        if coins:
+            edge = floor_hours(now, 1) if at is None else at
+            funding = None
+            if self._session.coin_funding_wanted(edge):
+                hours = max(rule.fund_hours for rule in coins) + COIN_FUNDING_PAD_HOURS
+                try:
+                    funding = await coin_funding_now(
+                        coins[0].fund_source, self.instrument.symbol, edge, hours
+                    )
+                except Exception as exc:
+                    self._log.warning(
+                        "live_coin_funding_unreadable", payload={"error": str(exc)[:140]}
+                    )
+            self._session.coin_funding = funding
+
+    async def _inject_lock_market(self, locks: dict[str, MarketLock], now: datetime) -> None:
+        """시장 잠그기의 시장 값 — 순위 열 · 기준 BTC 1H 종가 (`_inject_market_lock` 의 한 갈래)."""
+        ranks: dict[str, tuple[tuple[datetime, Decimal | None], ...]] = {}
+        for key, lock in locks.items():
+            try:
+                got = await lock_ranks_now(lock.funding, now)
+            except Exception as exc:
+                got = None
+                self._log.warning("live_lock_ranks_unreadable", payload={"error": str(exc)[:140]})
+            if got is not None:
+                ranks[key] = got
+        self._session.market_lock_ranks = ranks
+        hours = max(lock.ref_hours for lock in locks.values())
+        ref = dc_replace(self.instrument, symbol="BTC_USDT", name="BTC 무기한 (기준)")
+        edge = floor_hours(now, 1)
+        closes: dict[datetime, Decimal] | None = None
+        for attempt in range(LOCK_REF_TRIES):
+            try:
+                rows = await ref_rows(self._quotes, ref, hours + 4, now, frame=Timeframe.H1)
+                closes = {
+                    row.ts + timedelta(hours=1): row.close
+                    for row in rows
+                    if row.ts + timedelta(hours=1) <= now
+                }
+            except Exception as exc:
+                self._log.warning("live_lock_ref_unreadable", payload={"error": str(exc)[:140]})
+            if closes is not None and edge in closes:
+                break
+            if attempt + 1 < LOCK_REF_TRIES:
+                # 방금 닫힌 봉을 거래소가 아직 안 냈다 — 잠깐 뒤 다시(그 봉이 든 때만 기억한다).
+                await asyncio.sleep(LOCK_REF_WAIT)
+        self._session.market_lock_ref = closes
+
+    async def _apply_lock(self) -> None:
+        """세션이 적은 잠그기 줄을 거래소에서도 판다 (T1060).
+
+        Note:
+            체결 계약이 아직 없는 줄마다 줄 차례대로 한 번. 한 매매에서 터져도 다음 매매는 본다
+            (리스크를 줄이는 행동 · 규칙 #8-1).
+        """
+        if self.observe_only:
+            return
+        pending = [
+            item
+            for item in self._session.ledger.records
+            if item.outcome is Outcome.OPEN and any(_lock_pending(part) for part in item.locks)
+        ]
+        for held in pending:
+            try:
+                await self._apply_lock_parts(held)
+            except Exception as exc:
+                self.failures += 1
+                self.last_error = f"잠그기 실패: {exc}"[:200]
+                self._log.error(
+                    "live_lock_raised",
+                    payload={"trade_id": held.trade_id, "error": str(exc)[:200]},
+                )
+                self._defer_lock(held, "예외")
+
+    async def _apply_lock_parts(self, held: TradeRecord) -> None:
+        """한 매매의 안 판 잠그기 줄을 차례로 — 한 줄이 미뤄지면 뒤 줄은 다음 번에 본다."""
+        index = 0
+        while True:
+            live = self._ledger_record(held)
+            if live.outcome is not Outcome.OPEN or index >= len(live.locks):
+                return
+            if not _lock_pending(live.locks[index]):
+                index += 1
+                continue
+            if not await self._apply_lock_one(live, index):
+                return
+            index += 1
+
+    async def _apply_lock_one(self, held: TradeRecord, index: int) -> bool:
+        """잠그기 줄 하나 — `_apply_lock` 의 본체.
+
+        Args:
+            held: 보유 기록(줄 `index` 가 아직 체결 계약이 없다).
+            index: 잠그기 줄 번호.
+
+        Returns:
+            이 줄이 끝났으면(팔았음 · 거뒀음) 참 · 미뤘으면 거짓.
+        """
+        if not isinstance(self._orders, PositionAware):
+            return False
+        part = held.locks[index]
+        sent_key = (held.trade_id, index)
+        if part.sent:
+            found = await self._recover_lock(held, index)
+            if found is None:
+                self._defer_lock(held, "주문 이력을 못 읽었다 — 다시 보내지 않고 다시 묻는다")
+                return False
+            if found:
+                return True
+            sent = self._lock_sent_mono.get(sent_key)
+            if sent is not None and time.monotonic() - sent < SHARE_FRESH_S:
+                self._defer_lock(
+                    held, "방금 보낸 확정이 이력에 아직 없다", after=SHARE_STALE_RETRY_S
+                )
+                return False
+            # 보냈는데 이력에 체결이 없다 — 줄이는 주문이라 다시 낸다(안 내면 원장이 갈린다).
+        try:
+            snapshot = await self._orders.position_snapshot(self.instrument)
+            size = held_size(snapshot)
+        except Exception as exc:
+            self._log.warning(
+                "live_lock_unreadable", payload={"trade_id": held.trade_id, "error": str(exc)[:140]}
+            )
+            self._defer_lock(held, "포지션 조회 실패")
+            return False
+        long = held.direction is Direction.LONG
+        if size == 0 or (size > 0) != long:
+            self._undo_lock(held, index, "거래소에 같은 방향 포지션이 없다")
+            return True
+        sold = sum(item.contracts for item in held.locks[:index])
+        base = held.contracts
+        if base <= 0 and self._shared:
+            with contextlib.suppress(Exception):
+                base = await self._recover_share_contracts(held)
+            if base <= 0:
+                self._defer_lock(held, "몫 계약 수를 모른다")
+                return False
+        if base <= 0:
+            # 단독 판 — 진입 계약 수를 모르면 포지션 + 앞 줄이 판 것 - 불타기 몫이 처음 계약이다.
+            base = max(0, abs(size) + sold - held.add_contracts)
+        want = int((Decimal(base - sold) * part.share).to_integral_value(rounding=ROUND_FLOOR))
+        if want <= 0:
+            self._count_lock(part.rule, "small")
+            self._undo_lock(held, index, f"남은 계약 {base - sold} x {part.share} < 1")
+            return True
+        if self._shared:
+            others = sum(
+                self._share_contracts(item)
+                for item in self._session.ledger.records
+                if item.outcome is Outcome.OPEN and item.trade_id != held.trade_id
+            )
+            avail = abs(size) - others
+        else:
+            avail = abs(size)
+        qty = min(want, avail)
+        if qty <= 0:
+            self._undo_lock(held, index, f"이 몫 계약이 거래소에 없다(거래소 {abs(size)})")
+            return True
+        live = self._ledger_record(held)
+        sent_rec = _with_part(live, index, sent=True)
+        self._session.ledger.replace(sent_rec)
+        await self._persist()
+        self._lock_sent_mono[sent_key] = time.monotonic()
+        filled = 0
+        paid = Decimal(0)
+        failure: Exception | None = None
+        left = qty
+        for attempt in range(SHARE_CLOSE_ATTEMPTS):
+            try:
+                done = await self._orders.submit_order(
+                    lock_order(
+                        sent_rec,
+                        self.instrument,
+                        left,
+                        run=self._run_key,
+                        attempt=attempt,
+                        part=index,
+                    )
+                )
+            except Exception as exc:
+                failure = exc
+                break
+            self.orders += 1
+            got = self._filled_of(done, left)
+            if got > 0:
+                price = Decimal(str(done.average_price)) if done.average_price else part.price
+                filled += got
+                paid += price * got
+            left -= got
+            if left <= 0:
+                break
+        if filled <= 0:
+            tries = self._lock_tries.get(sent_key, 0) + 1
+            self._lock_tries[sent_key] = tries
+            detail = str(failure) if failure is not None else "체결 0(IOC 가 호가를 못 만남)"
+            self.failures += 1
+            self.last_error = f"잠그기 체결 0: {detail}"[:200]
+            self._log.error(
+                "live_lock_unfilled",
+                payload={
+                    "trade_id": held.trade_id,
+                    "rule": part.rule,
+                    "contracts": qty,
+                    "tries": tries,
+                    "error": detail[:200],
+                    "note": "줄이는 주문 — 곧 거래소 이력을 보고 다시 낸다",
+                },
+            )
+            await self._note_order(
+                held.trade_id, role="일부확정", status="rejected", error=detail[:180]
+            )
+            if tries >= LOCK_GIVE_UP_TRIES:
+                self._undo_lock(held, index, f"{tries} 번 체결 0")
+                return True
+            self._defer_lock(held, "체결 0")
+            return False
+        if filled < qty:
+            self._log.warning(
+                "live_lock_partial",
+                payload={
+                    "trade_id": held.trade_id,
+                    "rule": part.rule,
+                    "filled": filled,
+                    "wanted": qty,
+                    "note": "일부만 팔렸다 — 판 만큼만 몫으로 적는다",
+                },
+            )
+        await self._record_lock(
+            held.trade_id, index, filled, paid / Decimal(filled), base=base, want=want
+        )
+        return True
+
+    async def _recover_lock(self, held: TradeRecord, index: int) -> bool | None:
+        """보냈는데 결과를 모르는 잠그기를 **거래소 주문 이력에서** 찾는다 (규칙 #6).
+
+        Args:
+            held: `sent` 이고 체결 계약이 안 적힌 줄이 있는 보유 기록.
+            index: 그 줄 번호.
+
+        Returns:
+            찾아서 붙였으면 참 · 이력에 이 줄의 체결이 없으면 거짓 · 이력을 못 읽으면 None.
+        """
+        if not hasattr(self._orders, "recent_orders"):
+            return False
+        try:
+            rows = cast(
+                "list[dict[str, str]]",
+                await self._orders.recent_orders(self.instrument),  # type: ignore[attr-defined]
+            )
+        except Exception as exc:
+            self._log.warning(
+                "live_lock_recover_unreadable",
+                payload={"trade_id": held.trade_id, "error": str(exc)[:140]},
+            )
+            return None
+        kind = lock_kind(index)
+        filled = 0
+        paid = Decimal(0)
+        for row in rows:
+            if _kind_after_trade(str(row.get("text", "")), held.trade_id) != kind:
+                continue
+            try:
+                size = abs(int(Decimal(str(row.get("size") or 0))))
+                left = abs(int(Decimal(str(row.get("left") or 0))))
+                fill = Decimal(str(row.get("fill_price") or 0))
+            except Exception:
+                continue
+            if size - left > 0 and fill > 0:
+                filled += size - left
+                paid += fill * (size - left)
+        if filled <= 0:
+            return False
+        await self._record_lock(
+            held.trade_id, index, filled, paid / Decimal(filled), base=held.contracts, want=None
+        )
+        return True
+
+    async def _record_lock(
+        self,
+        trade_id: str,
+        index: int,
+        contracts: int,
+        fill: Decimal,
+        *,
+        base: int,
+        want: int | None,
+    ) -> None:
+        """잠그기 체결을 그 줄에 붙인다 — 판 계약 · 평단(관측) · 몫(판 계약 ÷ 처음 계약) (T1060).
+
+        Args:
+            trade_id: 매매 id.
+            index: 잠그기 줄 번호.
+            contracts: 판 계약 수.
+            fill: 체결 평단.
+            base: 처음 계약 수(몫의 분모).
+            want: 팔려던 계약 수(로그용 · 이력에서 되찾았으면 None).
+        """
+        live = next(
+            (item for item in self._session.ledger.records if item.trade_id == trade_id), None
+        )
+        if live is None or index >= len(live.locks):
+            return
+        frac = Decimal(contracts) / Decimal(base) if base > 0 else live.locks[index].frac
+        done = _with_part(live, index, sent=True, contracts=contracts, fill=fill, frac=frac)
+        self._session.ledger.replace(done)
+        self._lock_tries.pop((trade_id, index), None)
+        part = done.locks[index]
+        self._fired("market_lock", f"잠그기 {part.rule} {contracts} 계약 @ {fill}")
+        self._log.info(
+            "live_lock_filled",
+            payload={
+                "trade_id": trade_id,
+                "rule": part.rule,
+                "contracts": contracts,
+                "wanted": want,
+                "base": base,
+                "frac": str(part.frac),
+                "fill": str(fill),
+                "decided": str(part.price),
+                "at": part.at.isoformat(),
+                "left": self._share_contracts(done) if self._shared else None,
+                "note": "남은 몫 손절 · 목표는 그대로(몫 모드는 걸음 꼬리 점검이 크기를 다시 건다)",
+            },
+        )
+        await self._note_order(
+            trade_id, role="일부확정", status="filled", contracts=str(contracts), price=fill
+        )
+        await self._persist()
+
+    def _undo_lock(self, held: TradeRecord, index: int, why: str) -> None:
+        """잠그기 줄을 **건너뛴 줄로** 적는다 — 거래소에서 팔 수 없게 된 때 (T1060).
+
+        Args:
+            held: 보유 기록.
+            index: 잠그기 줄 번호.
+            why: 까닭(로그 · 줄의 `skipped`).
+
+        Note:
+            판 계약이 있으면 건드리지 않는다. 줄은 남기고 몫만 0 으로(원장 손익이 거래소 손익과
+            같게) — 그 잠그기는 그 매매에서 한 번 쓴 것이다(매매마다 한 번 · 다시 켜져도 안 판다).
+        """
+        live = self._ledger_record(held)
+        if index >= len(live.locks) or live.locks[index].contracts > 0:
+            return
+        rule = live.locks[index].rule
+        self._session.ledger.replace(
+            _with_part(live, index, frac=Decimal(0), sent=False, skipped=why[:60] or "skipped")
+        )
+        self._lock_tries.pop((held.trade_id, index), None)
+        self._fired("market_lock_undone", f"{rule} — {why}"[:160])
+        self._log.warning(
+            "live_lock_undone",
+            payload={
+                "trade_id": held.trade_id,
+                "rule": rule,
+                "why": why[:160],
+                "note": "잠그기를 거래소에서 못 판다 — 원장의 그 줄을 거뒀다",
+            },
+        )
+
+    def _count_lock(self, rule: str, what: str) -> None:
+        """잠그기 집행 셈을 세션 깔때기에 더한다(`lock:<이름>:<무엇>`)."""
+        funnel = getattr(self._session, "funnel", None)
+        if isinstance(funnel, dict):
+            key = f"lock:{rule}:{what}"
+            board = cast("dict[str, int]", funnel)
+            board[key] = board.get(key, 0) + 1
+
+    def _defer_lock(
+        self, held: TradeRecord, why: str, *, after: float = EXIT_RETRY_BACKOFF_S
+    ) -> None:
+        """이번 잠그기를 **미룬다** — 감시 루프가 곧 다시 낸다 (T1060 · 버리지 않는다).
+
+        Args:
+            held: 보유 기록.
+            why: 까닭(로그).
+            after: 다시 볼 때까지의 초.
+        """
+        self._lock_retry_at = time.monotonic() + after
+        self._log.warning(
+            "live_lock_deferred",
+            payload={
+                "trade_id": held.trade_id,
+                "why": why[:160],
+                "note": "잠그기를 미뤘다 — 곧 다시 낸다(줄이는 행동이라 버리지 않는다)",
+            },
+        )
+
+    async def _retry_deferred_locks(self) -> None:
+        """미룬 잠그기를 **걸음을 기다리지 않고** 다시 낸다 — 감시 루프가 부른다 (T1060)."""
+        at = self._lock_retry_at
+        if at is None or at > time.monotonic() or self._stepping.locked():
+            return
+        async with self._stepping:
+            self._lock_retry_at = None
+            await self._apply_lock()
+            await self._guard_stop()
+            await self._ensure_share_targets()
+            await self._persist()
+
+    def _hour_rules(self) -> tuple[int | None, int | None]:
+        """봉 사이 정시 시계가 볼 간격(초) — (확정 점검 · 개장 점검 봉). 선언 없으면 None."""
+        locks = [
+            rule
+            for book in self._session.playbooks
+            if (rule := cast("MarketLock | None", getattr(book, "market_lock", None))) is not None
+        ]
+        adds = [
+            rule
+            for book in self._session.playbooks
+            if (rule := cast("OpenBarAdd | None", getattr(book, "open_bar_add", None))) is not None
+        ]
+        hours = [lock.check_hours for lock in locks] + [
+            rule.check_hours
+            for book in self._session.playbooks
+            for rule in cast("tuple[CoinLock, ...]", getattr(book, "coin_locks", ()) or ())
+        ]
+        lock_s = min(hours) * 3600 if hours else None
+        add_s = min(interval_seconds(add.timeframe) for add in adds) if adds else None
+        return lock_s, add_s
+
+    def _lock_frames(self) -> tuple[Timeframe, ...]:
+        """코인 RSI 잠그기가 보는 봉 축 — 급전에 있는 것만(없으면 세션이 모름으로 센다)."""
+        frames = {
+            rule.frame
+            for book in self._session.playbooks
+            for rule in cast("tuple[CoinLock, ...]", getattr(book, "coin_locks", ()) or ())
+            if isinstance(rule, CoinRsiLock)
+        }
+        return tuple(
+            frame
+            for frame in sorted(frames, key=interval_seconds)
+            if frame in self._feed.timeframes
+        )
+
+    def _hour_due(self, mark: float, lock_s: int | None, add_s: int | None) -> tuple[bool, bool]:
+        """이 시각에 봉 사이 점검을 할까 — (시장 일부 확정 · 개장 점검 봉 더 싣기).
+
+        Args:
+            mark: 정시(유닉스 초).
+            lock_s: 확정 점검 간격(초 · 선언 없으면 None).
+            add_s: 점검 봉 축 간격(초 · 선언 없으면 None).
+
+        Returns:
+            둘 다 거짓이면 깨우지 않는다. 걷는 축 마감 시각은 마감 걸음(`_settle`)이 보므로 늘
+            거짓이다 · 걷는 축이 그 간격보다 굵지 않은 판(1H 판)도 거짓이다(걸음이 매번 본다).
+            볼 보유가 없으면 거짓(조회 0) — 더 싣기는 그 시장의 점검 봉이 이 시각에 닫힐 때만 참.
+        """
+        axis = interval_seconds(self.entry)
+        if int(mark) % axis == 0:
+            return False, False
+        lock = (
+            lock_s is not None
+            and axis > lock_s
+            and int(mark) % lock_s == 0
+            and self._session.lock_due()
+        )
+        add = (
+            add_s is not None
+            and axis > add_s
+            and int(mark) % add_s == 0
+            and self._session.open_add_due(datetime.fromtimestamp(mark, UTC))
+        )
+        return lock, add
+
+    async def _keep_hour_clock(self) -> None:
+        """걷는 축 사이 정시에 판을 깨워 확정 점검 · 개장 점검 봉 더 싣기를 본다 (T1060 · T1045 D).
+
+        Note:
+            걷는 축이 점검 간격보다 굵은 판(4H 판의 1H 점검)은 걷기 마감 걸음만으로는 점검 시각을
+            못 본다 — 걷기 마감이 아닌 정시마다, **볼 보유가 있을 때만** 깨운다(없으면 조회 0 ·
+            `_hour_due`). 걷기 마감 시각은 마감 걸음(`_settle`)이 본다.
+
+            🔴 개장 점검 봉 더 싣기(T1045 D)는 이 시계 전에는 4H 판에서 한 번도 못 나갔다 — 마감
+            걸음이 점검 봉 끝(서머타임 14 시 · 표준시 15 시 UTC)보다 한두 시간 뒤(16 시)에 판정해
+            러너가 늘 `ADD_STALE`(30 분)로 버렸다(T1060 확인 · 연구는 점검 봉 종가에 더 판다).
+
+            확정 점검은 입력(정산 줄 · 기준 봉 · 점검 봉)이 늦어 모름이면 세션이 `lock_waiting` 에
+            남기고, 이 시계가 `LOCK_RETRY_S` 마다 `LOCK_RETRY_WINDOW_S` 동안 같은 점검을 다시 본다
+            (정산 시각의 점검은 그 정산 줄이 몇 분 늦게 적힌다). 선언 없는 판은 바로 끝난다.
+        """
+        lock_s, add_s = self._hour_rules()
+        ticks = [span for span in (lock_s, add_s) if span is not None]
+        if not ticks:
+            return
+        tick = min(ticks)
+        while True:
+            try:
+                waiting = self._session.lock_waiting if lock_s is not None else None
+                now = datetime.now(UTC).timestamp()
+                if waiting is not None:
+                    if now - waiting.timestamp() > LOCK_RETRY_WINDOW_S:
+                        self._session.lock_give_up(waiting)
+                        self._log.warning(
+                            "live_lock_gave_up",
+                            payload={
+                                "at": waiting.isoformat(),
+                                "note": "점검 입력이 끝내 안 왔다 — 그 점검은 확정 없이 끝낸다",
+                            },
+                        )
+                        continue
+                    await asyncio.sleep(LOCK_RETRY_S)
+                    await self._hour_step(waiting, lock=True, add=False)
+                    continue
+                mark = now - now % tick + tick
+                await asyncio.sleep(mark - now + LOCK_SETTLE_S)
+                if add_s is not None:
+                    self._inject_event_calendar()
+                lock, add = self._hour_due(mark, lock_s, add_s)
+                if lock or add:
+                    await self._hour_step(datetime.fromtimestamp(mark, UTC), lock=lock, add=add)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.failures += 1
+                self.last_error = f"봉 사이 정시 점검: {exc}"[:200]
+                self._log.error("live_hour_clock_failed", payload={"error": str(exc)[:200]})
+                await asyncio.sleep(LOCK_RETRY_S)
+
+    async def _hour_step(self, at: datetime, *, lock: bool, add: bool) -> None:
+        """봉 사이 점검 한 번 — 5m 받기 · 확정(시장 값 · 점검 · 거래소) · 더 싣기(점검 · 주문).
+
+        Args:
+            at: 점검 시각(정시).
+            lock: 시장 일부 확정 점검을 하나(T1060).
+            add: 개장 점검 봉 더 싣기를 보나(T1045 D).
+
+        Note:
+            걸음과 같은 자물쇠 안에서 돈다(원장을 바꾼다). 걸음이 도는 중이면 잠깐 기다려 다시 보고,
+            끝내 못 잡으면 남긴다 — 확정 점검은 세션이 아직 안 봤으면 다음 시계가 다시 건다.
+            🔴 더 싣기는 점검 봉 5m 칸을 다 받았을 때만 본다 — 못 받은 채 보면 "모름" 으로 그
+            점검 봉을 써 버린다(규칙 #8-1 · 리스크 증가 행동). 그때는 걷기 마감이 그 봉을 보고
+            러너가 낡음으로 버린다(로그가 남는다).
+        """
+        for _ in range(STEP_REDO_TRIES):
+            if not self._stepping.locked():
+                break
+            await asyncio.sleep(STEP_REDO_WAIT)
+        else:
+            self._log.warning(
+                "live_hour_step_busy",
+                payload={"at": at.isoformat(), "note": "걸음이 겹쳐 이번 점검을 미뤘다"},
+            )
+            return
+        async with self._stepping:
+            step = interval_seconds(STEP_FRAME)
+            fresh = False
+            for attempt in range(EARLY_REFRESH_TRIES):
+                try:
+                    await self.refresh(STEP_FRAME, force=True)
+                except Exception as exc:
+                    self._log.warning("live_hour_refresh_failed", payload={"error": str(exc)[:140]})
+                rows = self._feed.observed(STEP_FRAME)
+                if rows and rows[-1].ts.timestamp() + step >= at.timestamp():
+                    fresh = True
+                    break
+                if attempt + 1 < EARLY_REFRESH_TRIES:
+                    await asyncio.sleep(EARLY_SETTLE_S)
+            if lock:
+                # T1060 — 코인 RSI 잠그기는 그 축(4H) 봉으로 본다
+                #   (다시 보기에서도 막 닫힌 봉을 받는다).
+                for frame in self._lock_frames():
+                    try:
+                        await self.refresh(frame, force=True)
+                    except Exception as exc:
+                        self._log.warning(
+                            "live_hour_refresh_failed",
+                            payload={"frame": frame.value, "error": str(exc)[:140]},
+                        )
+                await self._inject_market_lock(datetime.now(UTC), at)
+                self._session.lock_check(at)
+                await self._apply_lock()
+            if add and not fresh:
+                self._log.warning(
+                    "live_open_add_bars_stale",
+                    payload={
+                        "at": at.isoformat(),
+                        "note": "점검 봉 5m 를 다 못 받아 더 싣기를 봉 사이에 안 본다",
+                    },
+                )
+            elif add:
+                self._session.open_add_check(at)
+                await self._apply_add()
+            await self._guard_stop()
+            await self._ensure_share_targets()
+            await self._persist_funnel()
+            await self._persist()
 
     def _step_seq(self) -> int:
         """지금 걸음의 판정 봉 순번 — 메이커 청산 만료를 세는 단위 (T126)."""
@@ -11976,9 +12944,10 @@ class LiveRunner:
 
         Returns:
             계약 수. 반익은 1차 익절(`floor(계약 x 0.5)`)이든 신호 반익(`계약 // 2`)이든 같은 수다.
+            잠그기(T1060)는 줄마다 거래소에서 **실제로 판** 계약(아직이면 0)을 뺀다 — 판정과 주문
+            사이에도 몫 크기가 거래소와 같게.
         """
-        base = held.contracts - (held.contracts // 2 if held.half_at is not None else 0)
-        return max(0, base) + held.add_contracts
+        return max(0, held.contracts - _half_closed(held)) + held.add_contracts
 
     def _panic_unknown_open(self) -> frozenset[str]:
         """못 던진 몫 중 원장에서 **아직 열려 있는** 것 — 감사 `panic_share_unknown` 의 재료 (T826).
@@ -13490,15 +14459,42 @@ def funding_weight(record: TradeRecord, at: datetime) -> int:
         at: 정산 시각.
 
     Returns:
-        진입 계약 - 반익 절반(반익이 그 전이면) + 불타기(불타기가 그 전이면). 모르면 0.
+        진입 계약 - 반익 절반(반익이 그 전이면) - 그 전에 판 잠그기 계약 + 불타기(그 전이면).
+        모르면 0.
     """
     if record.contracts <= 0:
         return 0
     base = record.contracts
     if record.half_at is not None and record.half_at < at:
         base -= record.contracts // 2
+    base -= sum(part.contracts for part in record.locks if part.at < at)
     add = record.add_contracts if record.add_at is not None and record.add_at < at else 0
     return max(0, base) + add
+
+
+def _half_closed(record: TradeRecord) -> int:
+    """반익 · 잠그기로 거래소에서 판 처음 계약 수 (T1060).
+
+    Args:
+        record: 몫 기록.
+
+    Returns:
+        반익이면 `계약 // 2` + 잠그기 줄마다 실제로 판 계약(아직이면 0).
+    """
+    half = record.contracts // 2 if record.half_at is not None else 0
+    return half + record.locked_contracts
+
+
+def _lock_pending(part: LockPart) -> bool:
+    """아직 거래소에서 안 판(건너뛰지도 않은) 잠그기 줄인가."""
+    return part.contracts <= 0 and part.skipped is None
+
+
+def _with_part(record: TradeRecord, index: int, **changes: Any) -> TradeRecord:
+    """잠그기 줄 하나만 바꾼 사본."""
+    parts = list(record.locks)
+    parts[index] = dc_replace(parts[index], **changes)
+    return dc_replace(record, locks=tuple(parts))
 
 
 def share_traded_notional(record: TradeRecord, multiplier: Decimal) -> Decimal:

@@ -84,8 +84,19 @@ class UniverseSourceLike(Protocol):
         """USDT-M 전 심볼(상태 무관)."""
         ...
 
-    async def daily_quotes(self, symbol: str, q: date, lookback_days: int) -> dict[date, float]:
-        """심볼 하나의 닫힌 일봉 거래대금."""
+    async def daily_bars(
+        self, symbol: str, q: date, lookback_days: int
+    ) -> dict[date, tuple[float, float, float]]:
+        """심볼 하나의 닫힌 일봉 — `(거래대금, 고가, 종가)`(고가 · 종가 = 약한 반 재료).
+
+        Args:
+            symbol: 바이낸스 이름.
+            q: 분기 첫날.
+            lookback_days: 순위 창(일).
+
+        Returns:
+            `{UTC 날: (거래대금, 고가, 종가)}`.
+        """
         ...
 
 
@@ -151,7 +162,11 @@ def row_values(
         "boundary_gaps": {str(k): v for k, v in snap.boundary_gaps.items()},
         "legs": {k: list(v) for k, v in snap.legs.items()},
         "legs_gate": {k: list(v) for k, v in (legs_gate or {}).items()},
-        "source": dict(source),
+        "source": {
+            **dict(source),
+            # T1162 ⑦ — 약한 반 다리의 모집단 고점 거리(왜 이 목록인가) · 없으면 칸 없음.
+            **({"weak": {k: dict(v) for k, v in snap.weak.items()}} if snap.weak else {}),
+        },
     }
 
 
@@ -262,9 +277,16 @@ async def fetch_daily(
     ]
     daily: list[SymbolDaily] = []
     for p in listing:
-        quotes = await source.daily_quotes(p.symbol, q, lookback_days)
+        got = await source.daily_bars(p.symbol, q, lookback_days)
         daily.append(
-            SymbolDaily(symbol=p.symbol, quote_by_day=quotes, is_coin=True, is_perpetual=True)
+            SymbolDaily(
+                symbol=p.symbol,
+                quote_by_day={d: v[0] for d, v in got.items()},
+                is_coin=True,
+                is_perpetual=True,
+                high_by_day={d: v[1] for d, v in got.items()},
+                close_by_day={d: v[2] for d, v in got.items()},
+            )
         )
     statuses: dict[str, int] = {}
     for p in listing:

@@ -1,12 +1,16 @@
-"""T1045 — 개장 점검 봉 더 싣기(`open_bar_add`): 순수 식 · 달력 · 선언 · 세션 기록 (플랫폼 장치).
+"""T1045 — 개장 점검 봉 더 싣기(`open_bar_add`): 순수 식 · 달력 · 선언 · 세션 · 4H 판 봉 사이 점검.
 
 값은 장치를 재는 중립 값이다(실계좌 선언 값은 비공개 시험이 본다).
 """
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -31,6 +35,8 @@ from updown.common.domain.instrument import (
 from updown.common.domain.session import SessionConfigError, load_calendar
 from updown.orchestration.walkforward import Ledger, Seal, SealedFeed, Session
 from updown.orchestration.walkforward.ledger import Actor, Direction, Outcome, TradeRecord
+from updown.orchestration.walkforward.live_feed import LiveFeed
+from updown.orchestration.walkforward.live_runner import ADD_STALE, LiveRunner
 
 COIN = Instrument(Market.GATE, "AAA_USDT", "시험 코인", AssetType.COIN, Currency.USD)
 CAL = load_calendar()
@@ -364,3 +370,261 @@ class TestSessionRecord:
     def test_frozen_book_writes_nothing(self) -> None:
         got = _walk(_session({CHECK1: "497"}, rule=None))
         assert got.add_at is None and got.add_frac == Decimal(0)
+
+
+# ── 4H 판 — 걷는 축이 점검 봉보다 굵다 · 봉 사이 정시 점검 (T1060 확인) ────────────────────
+#
+# 실계좌 판은 걷는 축(첫 다리의 축) 마감에만 걷는다. 4H 마감은 12 · 16 시(UTC)이고 점검 봉(14 시
+# 시작)이 닫히는 15 시는 걷기 마감이 아니다 — 걷기 마감만으로는 16 시에야 판정하고, 그 판정은 이미
+# 한 시간 낡아 러너가 `ADD_STALE` 로 버린다. 러너의 봉 사이 정시 시계가 15 시에 `open_add_check` 를
+# 부른다(급전 = 실계좌 급전 · 커서는 4H 에 묶이고 5m 는 받아 둔 봉으로 본다).
+
+AXIS_AT = datetime(2026, 1, 8, 12, tzinfo=UTC)
+"""시드 끝 = 커서(앞 4H 마감)."""
+NEXT_AXIS = AXIS_AT + 4 * H
+"""다음 걷기 마감(16 시)."""
+
+
+def _book4(rule: OpenBarAdd | None = RULE) -> Playbook:
+    return replace(_book(rule), playbook_id="openadd4", timeframe=Timeframe.H4)
+
+
+def _hours(closes: dict[datetime, str]) -> list[tuple[datetime, str, str, str, str]]:
+    """`_session` 과 같은 시간 봉 명세 — 시가 = 앞 종가 · 고저 = 시 · 종 ± 1."""
+    hours: list[tuple[datetime, str, str, str, str]] = []
+    prev = Decimal(500)
+    for k in range(80):
+        t = START + H * k
+        close = Decimal(closes.get(t, str(prev)))
+        high, low = max(prev, close) + 1, min(prev, close) - 1
+        hours.append((t, str(prev), str(high), str(low), str(close)))
+        prev = close
+    return hours
+
+
+def _fold4(hours: list[tuple[datetime, str, str, str, str]]) -> list[Candle]:
+    out: list[Candle] = []
+    for g in range(0, len(hours) - 3, 4):
+        group = hours[g : g + 4]
+        out.append(
+            _bar(
+                group[0][0],
+                group[0][1],
+                str(max(Decimal(h[2]) for h in group)),
+                str(min(Decimal(h[3]) for h in group)),
+                group[-1][4],
+                Timeframe.H4,
+            )
+        )
+    return out
+
+
+def _four_hour(
+    closes: dict[datetime, str], *, opened_at: datetime = ENTRY_AT
+) -> tuple[Session, LiveFeed, list[Candle], list[Candle]]:
+    """커서가 12 시(4H)에 묶인 실계좌 급전의 판 · 숏 보유 하나 → (세션 · 급전 · 5m · 4H)."""
+    hours = _hours(closes)
+    fives = _fives(hours)
+    fours = _fold4(hours)
+    four = Timeframe.H4
+    feed = LiveFeed(
+        {
+            four: [b for b in fours if b.ts + 4 * H <= AXIS_AT],
+            Timeframe.M5: [b for b in fives if b.ts + M5 <= AXIS_AT],
+        },
+        four,
+    )
+    session = Session(
+        instrument=COIN,
+        playbooks=(_book4(),),
+        feed=feed,
+        ledger=Ledger(seed_cash=Decimal(10_000)),
+    )
+    session.event_calendar = CAL
+    record = TradeRecord(
+        trade_id="t-open4",
+        playbook=_book4().attribution,
+        actor=Actor.SYSTEM,
+        direction=Direction.SHORT,
+        placed_at=opened_at,
+        opened_at=opened_at,
+        entry=Decimal(500),
+        planned_stop=Decimal(700),
+        planned_target=Decimal(1),
+        planned_first=Decimal(1),
+        outcome=Outcome.OPEN,
+        cost_pct=Decimal("0.0015"),
+    )
+    session.ledger.add(record)
+    session._open = record  # pyright: ignore[reportPrivateUsage]
+    return session, feed, fives, fours
+
+
+def _arrive(feed: LiveFeed, fives: list[Candle], upto: datetime) -> None:
+    """러너가 받아 두는 5m(커서 뒤 · 판정 창 밖)를 `upto` 까지 채운다."""
+    feed.backfill(Timeframe.M5, [b for b in fives if b.ts >= AXIS_AT and b.ts + M5 <= upto])
+
+
+def _close_axis(feed: LiveFeed, fours: list[Candle]) -> None:
+    """12 ~ 16 시 4H 봉이 닫힌다(걷기 마감 · 커서 16 시)."""
+    feed.push(Timeframe.H4, next(b for b in fours if b.ts == AXIS_AT), closed=True)
+
+
+class TestFourHourBoard:
+    def test_the_axis_close_alone_judges_the_check_bar_after_the_runner_window(self) -> None:
+        # 🔴 결함의 꼴(고치기 전 실계좌): 15 시 점검 봉 판정이 16 시 걷기 마감에야 적힌다 — 한 시간
+        #    낡아 러너가 버린다(`test_live_add` · `stale`). 연구는 15 시 종가에 더 판다.
+        session, feed, fives, fours = _four_hour({CHECK1: "497"})
+        _arrive(feed, fives, NEXT_AXIS)
+        _close_axis(feed, fours)
+        session.step()
+        (got,) = session.ledger.records
+        assert got.add_at == CHECK1 + H
+        assert feed.cursor - got.add_at > ADD_STALE
+
+    def test_the_hour_check_judges_at_the_check_close_once(self) -> None:
+        session, feed, fives, fours = _four_hour({CHECK1: "497"})
+        assert not session.open_add_due(CHECK1)  # 14 시엔 점검 봉이 아직 안 닫혔다
+        assert session.open_add_due(CHECK1 + H)
+        _arrive(feed, fives, CHECK1 + H)
+        session.open_add_check(CHECK1 + H)
+        (got,) = session.ledger.records
+        assert got.add_at == CHECK1 + H and got.add_price == Decimal(497)
+        assert got.planned_stop == Decimal(700)  # 손절은 원 매매 그대로(규칙 #4)
+        assert not session.open_add_due(CHECK1 + H)  # 판정한 매매는 다시 안 깨운다
+        # 걷기 마감이 같은 점검 봉을 다시 봐도 한 번(매매당 첫 트리거 한 번)
+        _arrive(feed, fives, NEXT_AXIS)
+        _close_axis(feed, fours)
+        session.step()
+        assert session.funnel.get("open_add:openadd4") == 1
+        assert session.ledger.records[0].add_at == CHECK1 + H
+
+    def test_the_hour_check_keeps_the_eligibility_rules(self) -> None:
+        # 점검 봉 시작(14 시)에 아직 체결 전(14:05) — 이 점검은 이 매매 몫이 아니다
+        late, feed, fives, _ = _four_hour({CHECK1: "497"}, opened_at=CHECK1)
+        _arrive(feed, fives, CHECK1 + H)
+        late.open_add_check(CHECK1 + H)
+        assert late.ledger.records[0].add_at is None
+        assert late.funnel.get("open_add:not_held") == 1
+        # 문턱 아래 — 안 더하고, 그 매매의 다음 점검 봉은 다시 본다
+        miss, feed2, fives2, _ = _four_hour({CHECK1: "499"})
+        _arrive(feed2, fives2, CHECK1 + H)
+        miss.open_add_check(CHECK1 + H)
+        assert miss.ledger.records[0].add_at is None and miss.funnel.get("open_add:miss") == 1
+        assert miss.open_add_due(CHECK2 + H)
+
+    def test_due_only_when_the_market_check_bar_closes(self) -> None:
+        session, *_ = _four_hour({CHECK1: "497"})
+        assert not session.open_add_due(CHECK1 + 2 * H)  # 16 시 — 점검 봉 끝이 아니다
+        assert not session.open_add_due(datetime(2026, 1, 10, 15, tzinfo=UTC))  # 토요일
+        session.event_calendar = None
+        assert session.open_add_due(CHECK1 + 2 * H)  # 달력 모름 — 세션이 "모름" 으로 센다
+
+
+class _ClockRunner:
+    """봉 사이 정시 시계의 판단만 가진 러너 — 메서드는 진짜다."""
+
+    _hour_due = LiveRunner._hour_due  # pyright: ignore[reportPrivateUsage]
+    _hour_rules = LiveRunner._hour_rules  # pyright: ignore[reportPrivateUsage]
+
+    def __init__(self, entry: Timeframe, session: Session) -> None:
+        self.entry = entry
+        self._session = session
+
+
+class _StepRunner:
+    """봉 사이 점검 한 번(`_hour_step`)만 가진 러너 — 메서드는 진짜 · 나머지는 부른 순서만."""
+
+    _hour_step = LiveRunner._hour_step  # pyright: ignore[reportPrivateUsage]
+
+    def __init__(self, last_bar_end: datetime) -> None:
+        self.calls: list[Any] = []
+        self.warned: list[str] = []
+        self._stepping = asyncio.Lock()
+        self._last = _bar(last_bar_end - M5, "1", "1", "1", "1", Timeframe.M5)
+        self._feed = SimpleNamespace(observed=self._observed)
+        self._session = SimpleNamespace(open_add_check=self._check, lock_check=self._lock)
+        self._log = SimpleNamespace(warning=self._warn)
+
+    def _observed(self, frame: Timeframe) -> list[Candle]:
+        del frame
+        return [self._last]
+
+    def _check(self, at: datetime) -> None:
+        self.calls.append(("check", at))
+
+    def _lock(self, at: datetime) -> None:
+        self.calls.append(("lock", at))
+
+    def _warn(self, event: str, **kwargs: Any) -> None:
+        del kwargs
+        self.warned.append(event)
+
+    async def refresh(self, frame: Timeframe, *, force: bool = False) -> bool:
+        del frame, force
+        return True
+
+    async def _apply_add(self) -> None:
+        self.calls.append("apply_add")
+
+    async def _inject_market_lock(self, now: datetime, at: datetime | None = None) -> None:
+        del now
+        self.calls.append(("inject", at))
+
+    async def _apply_lock(self) -> None:
+        self.calls.append("apply_lock")
+
+    def _lock_frames(self) -> tuple[Timeframe, ...]:
+        return ()
+
+    async def _guard_stop(self) -> None:
+        self.calls.append("guard")
+
+    async def _ensure_share_targets(self) -> None:
+        return None
+
+    async def _persist_funnel(self) -> None:
+        return None
+
+    async def _persist(self) -> None:
+        return None
+
+
+class TestHourClock:
+    def test_four_hour_boards_wake_at_the_check_close_only(self) -> None:
+        session, *_ = _four_hour({CHECK1: "497"})
+        run = _ClockRunner(Timeframe.H4, session)
+        lock_s, add_s = run._hour_rules()  # pyright: ignore[reportPrivateUsage]
+        assert (lock_s, add_s) == (None, 3600)
+        due = run._hour_due  # pyright: ignore[reportPrivateUsage]
+        assert due((CHECK1 + H).timestamp(), lock_s, add_s) == (False, True)
+        assert due(CHECK1.timestamp(), lock_s, add_s) == (False, False)  # 점검 봉이 안 닫혔다
+        assert due(NEXT_AXIS.timestamp(), lock_s, add_s) == (False, False)  # 걷기 마감이 본다
+        hourly = _ClockRunner(Timeframe.H1, session)
+        assert hourly._hour_due((CHECK1 + H).timestamp(), lock_s, add_s) == (False, False)  # pyright: ignore[reportPrivateUsage]
+
+    def test_the_hour_step_checks_then_sends_and_guards_the_stop(self) -> None:
+        at = CHECK1 + H
+        run = _StepRunner(at)
+        asyncio.run(run._hour_step(at, lock=False, add=True))  # pyright: ignore[reportPrivateUsage]
+        assert run.calls == [("check", at), "apply_add", "guard"]
+
+    def test_the_lock_step_reads_inputs_for_that_check_then_sells_and_rearms_the_stop(self) -> None:
+        # T1060 — 잠그기 다시 보기는 그 점검 시각으로 바깥 값을 받고 · 판 뒤 손절을 다시 건다
+        at = CHECK1 + H
+        run = _StepRunner(at)
+        asyncio.run(run._hour_step(at, lock=True, add=False))  # pyright: ignore[reportPrivateUsage]
+        assert run.calls == [("inject", at), ("lock", at), "apply_lock", "guard"]
+
+    def test_missing_check_bars_do_not_use_up_the_check(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 🔴 5m 를 다 못 받은 채 보면 "모름" 으로 그 점검 봉을 써 버린다 — 안 보고 남긴다(#8-1)
+        import updown.orchestration.walkforward.live_runner as lr
+
+        monkeypatch.setattr(lr, "EARLY_SETTLE_S", 0.0)
+        at = CHECK1 + H
+        run = _StepRunner(at - M5)
+        asyncio.run(run._hour_step(at, lock=False, add=True))  # pyright: ignore[reportPrivateUsage]
+        assert run.calls == ["guard"]
+        assert "live_open_add_bars_stale" in run.warned

@@ -41,6 +41,7 @@ from updown.common.domain.candle import Candle
 from updown.common.domain.evidence import Family, Grade
 from updown.common.domain.instrument import Market, MarketGroup, Timeframe
 from updown.common.domain.reports import TrendDirection
+from updown.marketdata.ingest.timeframes import interval
 
 
 class PlaybookRegime(StrEnum):
@@ -1091,6 +1092,206 @@ class OpenBarAdd:
 
 
 @dataclass(frozen=True, slots=True)
+class FundingRankRule:
+    """시장 펀딩 순위 정의 — 정산마다 전 종목 펀딩 가운데값 평균을 앞 창에서 줄 세운 값 (T1060).
+
+    값(정산 s) = `source` 거래소 코인 무기한(결제 USDT) 전부의 그 정산 펀딩(정산 간격으로 나눠
+    `settle_hours` 시간 기준 % 로 맞춤) 가운데값 → 종목이 `min_symbols` 개 이상인 정산만 남긴 줄에서
+    s 까지 `avg` 개 평균 → s 앞 `window_days` 일(s 는 뺀다) 안의 평균값들 가운데 지금보다 **작은**
+    비율. 앞 값이 `min_history` 개 모자라면 값이 없다(모름). 시각 t 의 값은 t 이하 마지막 정산의 값.
+
+    Attributes:
+        source: 펀딩을 받는 거래소(작업이 원천을 고른다 · 표의 열쇠).
+        settle_hours: 정산 격자(UTC 0 시부터 이 간격) — 이 격자 밖 정산은 안 센다.
+        min_symbols: 가운데값을 쓰는 정산의 종목 수 하한.
+        avg: 평균 내는 정산 수.
+        window_days: 줄 세우는 앞 창(일).
+        min_history: 앞 창 안 평균값이 이 개수 이상일 때만 값이 있다.
+
+    Raises:
+        ValueError: 값이 범위 밖인 경우.
+
+    Note:
+        식은 `analysis.indicators.market_lock` 에 있다 — 실계좌 작업 · 러너 · 펀드 재현이 같은
+        함수를 쓴다. 표에는 정산마다 가운데값 한 줄만 적는다(평균 · 순위는 읽을 때 낸다).
+    """
+
+    source: str
+    settle_hours: int
+    min_symbols: int
+    avg: int
+    window_days: int
+    min_history: int
+
+    def __post_init__(self) -> None:
+        """값이 말이 되는지 — 선언 경로와 시험이 같은 검사를 지난다."""
+        if not self.source:
+            raise ValueError("펀딩 순위 원천 거래소가 비어 있다")
+        if self.settle_hours < 1 or 24 % self.settle_hours:
+            raise ValueError(f"정산 격자는 24 의 약수 시간: {self.settle_hours}")
+        if min(self.min_symbols, self.avg, self.window_days, self.min_history) < 1:
+            raise ValueError("펀딩 순위의 종목 수 · 평균 수 · 일수 · 앞 값 수는 1 이상")
+
+    @property
+    def table_market(self) -> str:
+        """정산 가운데값 표의 `market` 칸 — 원천과 격자가 다르면 줄도 따로다."""
+        return f"{self.source}:funding:{self.settle_hours}h"
+
+
+@dataclass(frozen=True, slots=True)
+class MarketLock:
+    """시장 상태가 **처음 켜진** 점검 시각에 이익 중인 숏 보유의 일부를 시장가로 확정한다 (T1060).
+
+    점검 = UTC `check_hours` 시간 경계마다(그 시각에 닫힌 가격 봉 종가로 본다). 자격 = 그 시각에
+    이미 체결돼 들고 있고 · 아직 일부 확정을 안 한 숏 · 점검 시각 종가가 진입가보다 낮다(이익 중).
+    켜짐 = 시장 펀딩 순위(`funding`) ≤ `rank_max` **그리고** 기준 종목 앞 `ref_hours` 시간 수익
+    (닫힌 1H 종가끼리) ≥ `ref_rise`. 지금 점검에 켜졌고 앞 점검(지금 - `check_hours` · 체결이 더
+    늦으면 체결 시각)에 꺼져 있었으면 그 매매의 처음 계약 `frac` 몫을 판다(매매당 한 번). 남은 몫은
+    원래 손절 · 청산 그대로다.
+
+    Attributes:
+        frac: 확정 몫 — 그때 **남은** 처음 계약 대비(불타기 몫은 안 판다 · 다른 잠그기가 먼저
+            팔았으면 남은 것의 몫). 원장은 매매마다 잠그기 줄(`LockPart`)로 적는다.
+        check_hours: 점검 간격(시간 · UTC 경계).
+        rank_max: 펀딩 순위 문턱(이하면 켜짐 쪽).
+        ref_hours: 기준 종목 수익을 재는 앞 시간.
+        ref_rise: 기준 종목 앞 수익 문턱(비율 · 이상이면 켜짐 쪽).
+        funding: 시장 펀딩 순위 정의.
+
+    Raises:
+        ValueError: 값이 범위 밖인 경우.
+
+    Note:
+        🔴 모르면(순위 · 기준 봉 · 점검 봉이 없음) 확정 않고 센다(`lock:market:unknown:*`) — 확정은
+        리스크를 줄이는 쪽이지만 정의된 사건이 아닌 때 팔면 다른 매매법이 된다. 대신 실계좌 러너는
+        입력이 늦게 오는 잠깐(정산 직후 등) 같은 점검을 다시 본다.
+    """
+
+    frac: Decimal
+    check_hours: int
+    rank_max: Decimal
+    ref_hours: int
+    ref_rise: Decimal
+    funding: FundingRankRule
+
+    def __post_init__(self) -> None:
+        """값이 일부 확정으로서 말이 되는지."""
+        _lock_common(self.frac, self.check_hours)
+        if not Decimal(0) <= self.rank_max <= Decimal(1):
+            raise ValueError(f"펀딩 순위 문턱은 0 ~ 1: {self.rank_max}")
+        if self.ref_hours < 1:
+            raise ValueError(f"기준 수익 시간은 1 이상: {self.ref_hours}")
+
+    @property
+    def name(self) -> str:
+        """잠그기 이름 — 매매당 한 번의 열쇠 · 깔때기 이름(코인 잠그기 이름과 겹치면 안 된다)."""
+        return MARKET_LOCK_NAME
+
+
+MARKET_LOCK_NAME = "market"
+"""시장 상태 잠그기(`MarketLock`)의 이름 — 코인 잠그기는 선언에서 이름을 받는다."""
+
+
+def _lock_common(frac: Decimal, check_hours: int) -> None:
+    """잠그기 공통 검사 — 몫은 남은 수량의 (0, 1) · 점검 간격은 24 의 약수 시간."""
+    if not Decimal(0) < frac < Decimal(1):
+        raise ValueError(f"일부 확정 몫은 0 초과 1 미만(남은 수량 대비): {frac}")
+    if check_hours < 1 or 24 % check_hours:
+        raise ValueError(f"점검 간격은 24 의 약수 시간: {check_hours}")
+
+
+@dataclass(frozen=True, slots=True)
+class CoinFundingLock:
+    """코인 숏 쏠림 반등이 **처음 켜진** 점검에 남은 수량의 몫을 확정한다 (T1060 · 둘째 잠그기).
+
+    그 숏 코인이 앞 시간 동안 크게 오르고 그 코인 펀딩이 음수(숏 쏠림)인 상태다.
+
+    켜짐 = 그 코인 앞 `ret_hours` 시간 수익(닫힌 1H 종가끼리) ≥ `ret_min` **그리고** 그 코인 앞
+    `fund_hours` 시간(정산 시각 ∈ (t - fund_hours, t]) 펀딩 평균(정산 간격으로 맞춘 %) < 0. 둘 중
+    하나라도 모르면 모름. 자격 · 점검 · 처음 켜짐은 `MarketLock` 과 같다(`first_on`).
+
+    Attributes:
+        name: 잠그기 이름(매매당 한 번의 열쇠 · 깔때기 이름).
+        frac: 그때 남은 처음 계약 대비 몫.
+        check_hours: 점검 간격(시간 · UTC 경계).
+        ret_hours: 코인 수익을 재는 앞 시간.
+        ret_min: 코인 앞 수익 문턱(비율 · 이상이면 켜짐 쪽).
+        fund_hours: 코인 펀딩 평균을 내는 앞 시간.
+        fund_source: 코인 펀딩을 받는 거래소(공개 자료).
+        first_on: 앞 점검이 꺼져 있었을 때만(처음 켜짐).
+
+    Raises:
+        ValueError: 값이 범위 밖인 경우.
+    """
+
+    name: str
+    frac: Decimal
+    check_hours: int
+    ret_hours: int
+    ret_min: Decimal
+    fund_hours: int
+    fund_source: str
+    first_on: bool = True
+
+    def __post_init__(self) -> None:
+        """값이 잠그기로서 말이 되는지."""
+        _lock_common(self.frac, self.check_hours)
+        if not self.name or self.name == MARKET_LOCK_NAME:
+            raise ValueError(f"코인 잠그기 이름이 비었거나 예약어다: {self.name!r}")
+        if self.ret_hours < 1 or self.fund_hours < 1:
+            raise ValueError("코인 수익 · 펀딩 시간은 1 이상")
+        if not self.fund_source:
+            raise ValueError("코인 펀딩 원천 거래소가 비어 있다")
+
+
+@dataclass(frozen=True, slots=True)
+class CoinRsiLock:
+    """그 숏 코인의 RSI 가 아주 낮은(과매도) 점검에 남은 수량의 몫을 확정한다 (T1060 · 셋째 잠그기).
+
+    켜짐 = 점검 시각에 닫힌 `frame` 봉까지의 Wilder RSI(`period`) ≤ `rsi_max`(그 시각에 끝난 봉이
+    없으면 모름). `first_on` 이 거짓이면 앞 점검은 안 본다 — 켜져 있는 첫 점검(이익 중)에 판다.
+
+    Attributes:
+        name: 잠그기 이름.
+        frac: 그때 남은 처음 계약 대비 몫.
+        check_hours: 점검 간격(시간 · UTC 경계 · `frame` 봉 경계와 같아야 한다).
+        frame: RSI 를 재는 봉 축.
+        period: RSI 기간.
+        rsi_max: 문턱(0 ~ 100 · 이하면 켜짐).
+        first_on: 앞 점검이 꺼져 있었을 때만.
+
+    Raises:
+        ValueError: 값이 범위 밖인 경우.
+    """
+
+    name: str
+    frac: Decimal
+    check_hours: int
+    frame: Timeframe
+    period: int
+    rsi_max: Decimal
+    first_on: bool = False
+
+    def __post_init__(self) -> None:
+        """값이 잠그기로서 말이 되는지."""
+        _lock_common(self.frac, self.check_hours)
+        if not self.name or self.name == MARKET_LOCK_NAME:
+            raise ValueError(f"코인 잠그기 이름이 비었거나 예약어다: {self.name!r}")
+        if self.period < 2:
+            raise ValueError(f"RSI 기간은 2 이상: {self.period}")
+        if not Decimal(0) < self.rsi_max < Decimal(100):
+            raise ValueError(f"RSI 문턱은 0 초과 100 미만: {self.rsi_max}")
+        if timedelta(hours=self.check_hours) % interval(self.frame) != timedelta(0):
+            raise ValueError(
+                f"점검 간격 {self.check_hours} 시간이 RSI 봉 축 {self.frame.value} 의 배수가 아니다"
+            )
+
+
+CoinLock = CoinFundingLock | CoinRsiLock
+"""코인 잠그기 — 같은 점검 시각에는 시장 잠그기(`MarketLock`) 뒤 선언 차례로 본다."""
+
+
+@dataclass(frozen=True, slots=True)
 class NewHighTilt:
     """전고점 크기 기울이기 선언 — 직전 `days` 일 최고가 위 돌파면 `on` 배 · 아니면 `off` 배.
 
@@ -1264,6 +1465,89 @@ class BarTilt:
         if self.low is not None and value < self.low:
             return False
         return not (self.high is not None and value >= self.high)
+
+
+@dataclass(frozen=True, slots=True)
+class SameBarRank:
+    """같은 신호 봉에 이 다리 진입이 여럿이면 앞 N 봉 수익이 **작은** 종목부터 든다(T1162 ⑥).
+
+    신호를 거르지 않는다 — 자리 · 증거금이 모자랄 때 "누가 먼저 드나" 만 정한다. 연구 엔진
+    `lordf=t1111/tbl_r120e`(R · 고친 꼴): 열쇠 = (확인 시각 · 조기 줄 먼저 · 점수 있는 줄 먼저 ·
+    점수 큰 순) · 점수 = -(신호 봉 종가 ÷ 2,880 봉 앞 종가 - 1) · 조기 줄은 그 줄의 30 분 종가로.
+
+    Attributes:
+        timeframe: 신호 봉 축(연구 1H).
+        lookback_bars: 되돌아보는 봉 수(연구 2,880 = 120 일).
+        wait_s: 같은 봉의 다른 판을 기다리는 최대 초(실계좌 러너 · 넘으면 온 판끼리 차례).
+
+    Raises:
+        ValueError: 값이 말이 안 되는 경우.
+    """
+
+    timeframe: Timeframe
+    lookback_bars: int
+    wait_s: Decimal
+
+    def __post_init__(self) -> None:
+        """값이 말이 되는지."""
+        if self.lookback_bars < 1:
+            raise ValueError(f"되돌아보는 봉 수 ≥ 1: {self.lookback_bars}")
+        if not Decimal(0) < self.wait_s <= Decimal(60):
+            raise ValueError(f"기다림 0 초과 60 초 이하: {self.wait_s}")
+
+
+@dataclass(frozen=True, slots=True)
+class RoomTilt:
+    """숏이 최근 바닥 앵커드 VWAP 아래 띠를 이미 깬 정도로 크기를 기울인다(T1147 · T1162 ⑪).
+
+    값 = (진입가 - (가운데 - `band_sigma` x sd)) ÷ (손절가 - 진입가) — 가운데 · sd 는 진입 앞 마지막
+    닫힌 `timeframe` 봉 i 에서 확정된(p + k ≤ i) 가장 최근 바닥 피벗(좌우 `pivot_k` 봉)부터 i 까지의
+    (고 + 저 + 종) ÷ 3 거래량 가중 평균 · 표준편차(`analysis.indicators.anchored_band`). 진입가 ·
+    손절가 = 셋업의 계획 진입 · 처음 손절(연구 원장의 진입가 · 손절 %).
+
+    Attributes:
+        timeframe: 잴 봉(연구 4H).
+        high: 값이 이보다 **작으면** 띠 안(제외 끝) — 연구 표지 "앞선 분포 자리 < 0.4" 를
+            연구 창 전체
+            분포에서 같은 판정이 되는 고정 문턱으로 옮긴 값.
+        mult: 띠 안일 때 크기 배수(0 초과).
+        pivot_k: 피벗 좌우 봉 수(연구 3).
+        band_sigma: 띠 sd 배수(연구 1).
+        min_bars: 봉이 이보다 적으면 모름(연구 i ≥ 60 = 61 봉).
+
+    Raises:
+        ValueError: 값이 말이 안 되는 경우.
+
+    Note:
+        숏 다리 전용(손절이 진입 위). 값을 모르면 배수 1(연구에서 표지가 없는 줄과 같다).
+    """
+
+    timeframe: Timeframe
+    high: Decimal
+    mult: Decimal
+    pivot_k: int = 3
+    band_sigma: Decimal = Decimal(1)
+    min_bars: int = 61
+
+    def __post_init__(self) -> None:
+        """값이 기울임으로서 말이 되는지."""
+        if self.mult <= 0:
+            raise ValueError(f"배수는 0 보다 크다: {self.mult}")
+        if self.pivot_k < 1 or self.min_bars < 2 * self.pivot_k + 1:
+            raise ValueError(f"피벗 k ≥ 1 · 최소 봉 ≥ 2k + 1: {self.pivot_k} · {self.min_bars}")
+        if self.band_sigma < 0:
+            raise ValueError(f"띠 sd 배수 ≥ 0: {self.band_sigma}")
+
+    def holds(self, value: float) -> bool:
+        """값이 띠 안(< high)인가.
+
+        Args:
+            value: room 값.
+
+        Returns:
+            띠 안이면 참.
+        """
+        return value < float(self.high)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2133,6 +2417,15 @@ class Playbook:
     `TradeRecord.initial_stop`(없으면 지금 손절 — 진입 뒤 손절을 옮기는 규칙이 없는 다리 전용).
     ⛔ None 이면 동결이다 (§5.6.2).
     """
+    take_profit_r: Decimal | None = None
+    """처음 손절 거리의 R 배 자리에 **전량 익절 목표**를 건다(T1162 ⑬ 5R · ⑭ 8R).
+
+    진입할 때 목표가 = 진입가 x (1 -/+ R x 손절 %)
+    (손절 % = 셋업의 (손절 - 계획 진입) ÷ 계획 진입 · 결정 층 `r_multiple_target`) ·
+    셋업이 낸 목표(형식 목표 포함)를 대신한다. 체결 = 세션 목표 판정(같은 봉이면 손절 먼저 ·
+    지난 판단 뒤 봉 전부) + 러너의 reduce-only 지정가. 연구 엔진 T1146 ㉮ `texit=...+tp:R` ·
+    T1143 보험 익절과 같은 식. ⛔ None 이면 동결이다 (§5.6.2).
+    """
     trail_exit_pct_long: Decimal | None = None
     """롱 보유 중 판정 TF 종가가 **보유 뒤 최고가 대비 X% 아래로 마감**하면 전량 나간다.
 
@@ -2257,6 +2550,18 @@ class Playbook:
     (`Session.calendar`). 불타기와 한 칸을 쓴다 · 모르면 안 더한다(규칙 #8-1).
 
     ⛔ 선언이 None 이면 동결이다 (§5.6.2)."""
+    market_lock: MarketLock | None = None
+    """시장 상태가 처음 켜진 점검에 이익 중인 숏의 일부를 확정한다(T1060 · `MarketLock`) — 시장
+    값(펀딩 순위 · 기준 1H 종가)은 러너 주입(`Session.market_lock_ranks` · `market_lock_ref`).
+    원장은 잠그기 줄(`TradeRecord.locks`)에 적는다(반익 없는 매매법에만) · 모르면 안 판다.
+
+    ⛔ 선언이 None 이면 동결이다 (§5.6.2)."""
+    coin_locks: tuple[CoinLock, ...] = ()
+    """그 숏 코인 상태로 남은 수량의 몫을 확정하는 잠그기들(T1060 · `CoinFundingLock` ·
+    `CoinRsiLock`) — 같은 점검 시각에는 `market_lock` 다음 선언 차례 · 매매마다 저마다 한 번 · 몫 =
+    그때 남은 수량의 몫. 코인 펀딩은 러너 주입(`Session.coin_funding`) · 가격 · RSI 는 판의 봉.
+
+    ⛔ 비어 있으면 동결이다 (§5.6.2)."""
     new_high_tilt: NewHighTilt | None = None
     """전고점 크기 기울이기(446 · 447차) — 시장가 진입의 노출에 곱한다.
 
@@ -2275,6 +2580,14 @@ class Playbook:
     0 이면 건너뜀.
 
     ⛔ 비어 있으면 동결이다 (§5.6.2)."""
+    same_bar_rank: SameBarRank | None = None
+    """같은 신호 봉 진입의 차례 = 앞 N 봉 수익 작은 종목부터(T1162 ⑥ · 러너 · 재현이 편다).
+
+    ⛔ None 이면 동결이다 (§5.6.2) — 도착 차례(실계좌) · 씨앗 차례(재현) 그대로."""
+    room_tilt: RoomTilt | None = None
+    """숏이 최근 바닥 앵커드 VWAP 아래 띠를 깬 정도의 크기 기울임(T1162 ⑪) — 노출에 곱한다.
+
+    ⛔ None 이면 동결이다 (§5.6.2)."""
     size_windows: DateWindows | None = None
     """날짜 창 크기(T389 · G2) — 신호봉 마감 날짜가 창 안이면 진입 노출에 곱한다.
 

@@ -69,11 +69,13 @@ class FakeSource:
         self.calls += 1
         return self.perps
 
-    async def daily_quotes(self, symbol: str, q: date, lookback_days: int) -> dict[date, float]:
+    async def daily_bars(
+        self, symbol: str, q: date, lookback_days: int
+    ) -> dict[date, tuple[float, float, float]]:
         self.calls += 1
         if symbol == self.fail_on:
             raise UniverseSourceError("받기 실패")
-        return {q - timedelta(days=d): self.vols[symbol] for d in range(1, 200)}
+        return {q - timedelta(days=d): (self.vols[symbol], 1.0, 1.0) for d in range(1, 200)}
 
 
 @dataclass

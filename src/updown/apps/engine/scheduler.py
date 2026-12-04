@@ -395,6 +395,7 @@ def register_breadth_job(
 
     books = load_playbooks()
     register_ranked_breadth_job(scheduler, factory, books, run_soon_s=run_soon_s)
+    register_funding_settle_job(scheduler, factory, books, run_soon_s=run_soon_s)
     params = params_of(books)
     if not params:
         _logger.info("breadth_job_idle", payload={"note": "선언한 매매법이 없다"})
@@ -546,6 +547,112 @@ def register_ranked_breadth_job(
     _logger.info("job_registered", payload={"job": "ranked_breadth", "rules": len(rules)})
 
 
+FUNDING_CHECK_MINUTE = 1
+"""매시 이 분(정각 뒤 1 분)에 정산 펀딩 줄이 있는지 점검한다 — 정산 시각(UTC 0 · 8 · 16 시) 뒤 첫
+점검이 그 정산 줄을 낸다(T1060 · 거래소가 그 정산을 적을 틈 · `FundingJobConfig.settle_s`)."""
+FUNDING_SOURCES = frozenset({"BINANCE"})
+"""정산 펀딩 작업이 받을 줄 아는 원천 — 선언의 `source` 가 이 밖이면 등록하지 않고 오류를 남긴다."""
+
+
+def register_funding_settle_job(
+    scheduler: AsyncIOScheduler,
+    factory: "async_sessionmaker[AsyncSession]",
+    books: Any,
+    *,
+    run_soon_s: float | None = None,
+) -> None:
+    """정산 펀딩 가운데값 작업 — 매시 한 번 점검하고 빈 정산 줄이 있을 때만 원천에 묻는다 (T1060).
+
+    Args:
+        scheduler: 엔진 스케줄러.
+        factory: DB 세션 팩토리.
+        books: 매매법 선언 전부(`load_playbooks()`).
+        run_soon_s: 등록 뒤 이 초 뒤에 한 번 먼저 돈다. None 이면 다음 정시 점검까지 기다린다.
+
+    Note:
+        `market_lock` 을 선언한 매매법이 없으면 등록하지 않는다(할 일이 없다). 처음 한 번은 순위 창
+        (선언 `window_days` + 여유) 전체를 채운다 — 끝난 달은 공개 월간 아카이브(폐지 심볼 포함 ·
+        심볼 약 700 x 창의 달 수 · 대개 404 로 바로 끝남 · 십여 분), 이번 달은 공개 API(지금 목록
+        심볼마다 한 번 · 호출 사이 0.65 초 · 약 6 분). 그 뒤 정산마다 공개 API 로 심볼당 한 번(약
+        6 분). await 하며 쉬므로 이벤트 루프를 막지 않는다. 메모리는 정산마다 부동소수 배열
+        하나(한 달 약 0.5 MB). 실패하면 다음 정시에 다시 한다 — 그동안 러너는 그 정산을
+        "모름" 으로 읽고 확정하지 않는다(규칙 #8).
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from updown.marketdata.provider import funding_archive, universe_source
+    from updown.orchestration.rebalancer.funding_job import (
+        FundingJobConfig,
+        FundingSettleStore,
+        funding_rules_of,
+        run_funding_settles,
+    )
+
+    rules = funding_rules_of(books)
+    if not rules:
+        _logger.info("funding_settle_job_idle", payload={"note": "선언한 매매법이 없다"})
+        return
+    unknown = sorted({r.source for r in rules} - FUNDING_SOURCES)
+    if unknown:
+        # 🔴 조용히 넘기지 않는다(규칙 #8) — 줄이 안 생기면 러너가 그 선언의 확정을 모름으로 읽는다.
+        _logger.error(
+            "funding_settle_job_unsupported",
+            payload={"sources": unknown, "note": "모르는 원천 — 작업을 등록하지 않는다"},
+        )
+        return
+    store = FundingSettleStore(factory)
+    cfg = FundingJobConfig()
+
+    async def job() -> None:
+        for rule in rules:
+            source = universe_source(pace_s=cfg.pace_s)
+            archive = funding_archive(pace_s=cfg.archive_pace_s)
+            try:
+                out = await run_funding_settles(
+                    store, source, rule, now=datetime.now(UTC), cfg=cfg, archive=archive
+                )
+            finally:
+                await source.aclose()
+                await archive.aclose()
+            bad = out.action == "skipped" and out.failed > 0
+            log = _logger.warning if bad else _logger.info
+            latest = out.latest
+            log(
+                "funding_settle_job_checked",
+                payload={
+                    "market": out.market,
+                    "action": out.action,
+                    "written": out.written,
+                    "symbols": out.symbols,
+                    "failed": out.failed,
+                    "deferred": None if out.deferred is None else out.deferred.isoformat(),
+                    "reason": out.reason,
+                    "latest": None
+                    if latest is None
+                    else [latest[0].isoformat(), str(latest[1]), latest[2]],
+                    "calls": source.calls,
+                    "archive_calls": archive.calls,
+                    "weight_max": source.weight_max,
+                },
+            )
+
+    soon: dict[str, Any] = {}
+    if run_soon_s is not None:
+        soon["next_run_time"] = datetime.now(UTC) + timedelta(seconds=run_soon_s)
+    scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]
+        _traced("funding_settles", job),
+        trigger=CronTrigger(timezone="UTC", minute=FUNDING_CHECK_MINUTE, second=0),
+        id="funding_settles",
+        name="funding_settles",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=1800,
+        replace_existing=True,
+        **soon,
+    )
+    _logger.info("job_registered", payload={"job": "funding_settles", "rules": len(rules)})
+
+
 def register_announcement_job(
     scheduler: AsyncIOScheduler,
     factory: "async_sessionmaker[AsyncSession]",
@@ -576,6 +683,7 @@ def register_announcement_job(
 
     from updown.analysis.announcements import load_title_rules
     from updown.analysis.listings import load_listing_rules
+    from updown.analysis.market_onset import load_onset_rules
     from updown.analysis.playbook.select import load_playbooks
     from updown.analysis.supply_schedule import load_supply_rules
     from updown.decision.universe import DEFAULT_CONFIG_PATH as UNIVERSE_PATH
@@ -598,12 +706,14 @@ def register_announcement_job(
     # 빠지고 오류(알림)로 남는다(규칙 #8 · 그 다리는 사건을 못 받아 새 진입이 없다).
     listing_all = _load_or_log(load_listing_rules, "listings")
     supply_all = _load_or_log(load_supply_rules, "supply_events")
+    onset_all = _load_or_log(load_onset_rules, "market_events")
     rules_all = _load_or_log(load_title_rules, "kinds")
-    twice = [
-        k for k in kinds if sum(k in table for table in (listing_all, supply_all, rules_all)) > 1
-    ]
+    tables = (listing_all, supply_all, onset_all, rules_all)
+    twice = [k for k in kinds if sum(k in table for table in tables) > 1]
     title_kinds = [
-        k for k in kinds if k not in listing_all and k not in supply_all and k not in twice
+        k
+        for k in kinds
+        if k not in listing_all and k not in supply_all and k not in onset_all and k not in twice
     ]
     missing = [k for k in title_kinds if k not in rules_all]
     if missing or twice:
@@ -635,6 +745,13 @@ def register_announcement_job(
         _register_or_log(
             "supply_events",
             lambda: register_supply_job(scheduler, factory, supply_rules, run_soon_s=None),
+        )
+    onset_rules = [onset_all[k] for k in kinds if k in onset_all and k not in twice]
+    if onset_rules:
+        # T1060 — 시장 상태 발동 갈래(설정 `market_events`): 매시 봉 마감 직후 몇 번 점검.
+        _register_or_log(
+            "market_events",
+            lambda: register_market_event_job(scheduler, factory, onset_rules),
         )
     if not title_kinds:
         return
@@ -942,5 +1059,127 @@ def register_supply_job(
             "kinds": [r.kind for r in rules],
             "check_minute": cfg.check_minute,
             "refresh_hour": cfg.refresh_hour,
+        },
+    )
+
+
+def register_market_event_job(
+    scheduler: AsyncIOScheduler,
+    factory: "async_sessionmaker[AsyncSession]",
+    rules: Any,
+) -> None:
+    """시장 상태 발동 사건 작업 — 매시 봉 마감 직후 몇 번(`check_minutes`) 점검 (T1060).
+
+    Args:
+        scheduler: 엔진 스케줄러.
+        factory: DB 세션 팩토리.
+        rules: 시장 발동 갈래 규칙들(`analysis.market_onset.MarketOnsetRule` · 선언한 것만).
+
+    Note:
+        점검 한 번 = 정산 가운데값 줄 DB 읽기 하나 + 기준 종목 1H 봉 한 번(순위 거래소 공개 ·
+        가중치 1)이 거의 전부다. 펀딩 순위가 문턱 안인 날은 그날 순위 문(순위 거래소 무기한마다
+        30 일 1H 봉 · 약 650 번 · 간격 `rank_pace_s`)을 한 번 미리 짓는다. 발동한 정시에만 순위 문
+        종목마다 앞 펀딩(약 200 번 · 간격 `fund_pace_s`) · 두 거래소 시세 · 계약 표를 한 번씩.
+        정한 정시는 프로세스 기억에 둔다(재시작하면 그 정시를 다시 본다 — 같은 열쇠 줄은 먼저 적힌
+        것이 남는다). 실패는 작업 안에서 표 · 경고 · 알림으로 남는다(#8).
+    """
+    from datetime import UTC, date, datetime, timedelta
+
+    from updown.analysis.market_onset import MarketOnsetRule
+    from updown.decision.universe import DEFAULT_CONFIG_PATH as UNIVERSE_PATH
+    from updown.decision.universe_names import load_name_chain
+    from updown.marketdata.provider import (
+        gate_universe_facts,
+        rank_turnover_source,
+        universe_source,
+    )
+    from updown.orchestration.rebalancer.announce_job import AnnouncementStore, make_event_mapper
+    from updown.orchestration.rebalancer.funding_job import FundingSettleStore
+    from updown.orchestration.rebalancer.market_event_job import (
+        MarketEventState,
+        load_market_event_job_config,
+        run_market_events,
+    )
+    from updown.orchestration.rebalancer.supply_job import rank_members
+
+    if not rules:
+        return
+    cfg = load_market_event_job_config()
+    chain = load_name_chain(UNIVERSE_PATH)
+    store = AnnouncementStore(factory)
+    settles = FundingSettleStore(factory)
+    state = MarketEventState()
+
+    async def ranks(rule: Any, start: datetime, end: datetime) -> Any:
+        return await settles.rows(rule.table_market, start, end)
+
+    async def ref(symbol: str, start: datetime, end: datetime) -> Any:
+        src = rank_turnover_source("BINANCE", pace_s=0.0)
+        try:
+            rows = await src.hourly_rows(symbol, start, end)
+        finally:
+            await src.aclose()
+        return {t + timedelta(hours=1): close for t, close, _v in rows}
+
+    async def members(rule: MarketOnsetRule, day: date, now: datetime) -> frozenset[str]:
+        src = rank_turnover_source(rule.rank_source, pace_s=cfg.rank_pace_s)
+        try:
+            return await rank_members(src, rule, day, now)
+        finally:
+            await src.aclose()
+
+    async def funding(name: str, start: datetime, end: datetime) -> Any:
+        src = universe_source(pace_s=cfg.fund_pace_s)
+        try:
+            return await src.funding_history(name, start, end)
+        finally:
+            await src.aclose()
+
+    async def mapper(tokens: Any) -> Any:
+        rank = universe_source()
+        order = gate_universe_facts()
+        try:
+            return await make_event_mapper(rank, order, chain, exact=True)(tokens)
+        finally:
+            await rank.aclose()
+            await order.aclose()
+
+    async def job() -> None:
+        try:
+            await run_market_events(
+                store,
+                rules,
+                ranks=ranks,
+                ref=ref,
+                members=members,
+                funding=funding,
+                mapper=mapper,
+                now=datetime.now(UTC),
+                cfg=cfg,
+                state=state,
+            )
+        except Exception as exc:  # 작업 전체 실패 — 다음 점검 분에 다시
+            _logger.error(
+                "market_event_job_failed", payload={"error": f"{type(exc).__name__}: {exc}"[:200]}
+            )
+
+    scheduler.add_job(  # pyright: ignore[reportUnknownMemberType]
+        _traced("market_events", job),
+        trigger=CronTrigger(
+            timezone="UTC", minute=",".join(str(m) for m in cfg.check_minutes), second=30
+        ),
+        id="market_events",
+        name="market_events",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=300,
+        replace_existing=True,
+    )
+    _logger.info(
+        "job_registered",
+        payload={
+            "job": "market_events",
+            "kinds": [r.kind for r in rules],
+            "check_minutes": list(cfg.check_minutes),
         },
     )

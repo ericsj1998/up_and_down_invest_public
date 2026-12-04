@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import math
@@ -29,14 +30,35 @@ import yaml
 DEFAULT_CONFIG_PATH = Path("config/universe.yml")
 
 RuleName = Literal[
-    "top", "sample", "anchor_plus_sample", "anchor_union_top", "anchor_plus_rest_top", "static"
+    "top",
+    "sample",
+    "anchor_plus_sample",
+    "anchor_plus_weak_half",
+    "anchor_union_top",
+    "anchor_plus_rest_top",
+    "static",
 ]
 _RULES: frozenset[str] = frozenset(
-    {"top", "sample", "anchor_plus_sample", "anchor_union_top", "anchor_plus_rest_top", "static"}
+    {
+        "top",
+        "sample",
+        "anchor_plus_sample",
+        "anchor_plus_weak_half",
+        "anchor_union_top",
+        "anchor_plus_rest_top",
+        "static",
+    }
 )
 _ANCHOR_RULES: frozenset[str] = frozenset(
-    {"sample", "anchor_plus_sample", "anchor_union_top", "anchor_plus_rest_top"}
+    {
+        "sample",
+        "anchor_plus_sample",
+        "anchor_plus_weak_half",
+        "anchor_union_top",
+        "anchor_plus_rest_top",
+    }
 )
+_WEAK_RULES: frozenset[str] = frozenset({"anchor_plus_weak_half"})
 _SAMPLE_RULES: frozenset[str] = frozenset({"sample", "anchor_plus_sample"})
 BOUNDARY_RANKS: tuple[int, ...] = (6, 40, 100)
 """경계 간격을 남기는 순위 — "왜 이 분기 목록이 달라졌나" 를 바로 답하려고 적는다."""
@@ -80,7 +102,9 @@ class LegRule:
     """다리 하나의 우주 규칙.
 
     Attributes:
-        rule: `top`(순위 위 n) · `sample`(모집단 임의 n) · `anchor_plus_sample`(닻 + 임의 n) ·
+        rule: `top`(순위 위 n · `skip_top` 이 있으면 그만큼 위를 뺀 다음 자리부터) ·
+            `sample`(모집단 임의 n) · `anchor_plus_sample`(닻 + 임의 n) ·
+            `anchor_plus_weak_half`(닻 + 모집단에서 고점 거리가 낮은(약한) 반 — T1162 ⑦) ·
             `anchor_union_top`(닻 합집합 순위 위 n) · `anchor_plus_rest_top`(닻 + 닻 뺀 순위 위 n) ·
             `static`(`symbols` 그대로).
         n: 개수.
@@ -91,6 +115,10 @@ class LegRule:
         require_alive: 모집단을 살아 있는 종목으로 제한.
         salt: 씨앗 꼬리.
         symbols: `static` 의 종목.
+        skip_top: `top` 에서 뺄 순위 위 자리 수(T1162 ⑧ 수축 숏 위 10 빼기 — 0 이면 안 뺌).
+        weak_days: 고점 거리 창(일) — `anchor_plus_weak_half` 만.
+        weak_gap_days: 고점 거리의 날 자리를 찾을 때 허용하는 빈 날 수
+            (그 날이 없으면 앞쪽 이 일수 안의 가장 가까운 날 · 연구 `weak_vals` 의 3 일).
     """
 
     rule: RuleName
@@ -102,6 +130,9 @@ class LegRule:
     require_alive: bool = False
     salt: str = ""
     symbols: tuple[str, ...] = ()
+    skip_top: int = 0
+    weak_days: int = 0
+    weak_gap_days: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,40 +175,56 @@ class UniverseConfig:
             "anchors": {k: sorted(v) for k, v in self.anchors.items()},
             "excludes": {k: sorted(v) for k, v in self.excludes.items()},
             "top_anchor_n": self.top_anchor_n,
-            "legs": {
-                k: {
-                    "rule": v.rule,
-                    "n": v.n,
-                    "anchor": v.anchor,
-                    "pool_top": v.pool_top,
-                    "exclude_sets": list(v.exclude_sets),
-                    "exclude_legs": list(v.exclude_legs),
-                    "require_alive": v.require_alive,
-                    "salt": v.salt,
-                    "symbols": list(v.symbols),
-                }
-                for k, v in self.legs.items()
-            },
+            "legs": {k: _leg_digest_body(v) for k, v in self.legs.items()},
         }
         raw = json.dumps(body, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def _leg_digest_body(leg: LegRule) -> dict[str, Any]:
+    """다리 규칙의 지문 몸통 — T1162 에서 더한 칸은 값이 있을 때만 넣는다.
+
+    까닭: 옛 규칙의 지문이 글자 하나 안 바뀌어야 이미 저장된 분기 스냅샷 · 골든 시험이
+    그대로 맞는다.
+    """
+    body: dict[str, Any] = {
+        "rule": leg.rule,
+        "n": leg.n,
+        "anchor": leg.anchor,
+        "pool_top": leg.pool_top,
+        "exclude_sets": list(leg.exclude_sets),
+        "exclude_legs": list(leg.exclude_legs),
+        "require_alive": leg.require_alive,
+        "salt": leg.salt,
+        "symbols": list(leg.symbols),
+    }
+    if leg.skip_top:
+        body["skip_top"] = leg.skip_top
+    if leg.weak_days:
+        body["weak_days"] = leg.weak_days
+        body["weak_gap_days"] = leg.weak_gap_days
+    return body
+
+
 @dataclass(frozen=True, slots=True)
 class SymbolDaily:
-    """심볼 하나의 일봉 거래대금(입력).
+    """심볼 하나의 일봉(입력).
 
     Attributes:
         symbol: 순위 자료의 심볼 이름(`BTCUSDT`).
         quote_by_day: UTC 일 → 결제 통화 거래대금. 0 이하는 봉이 없는 날로 친다.
         is_coin: 코인 자산인가.
         is_perpetual: 무기한 계약인가.
+        high_by_day: UTC 일 → 고가(약한 반 규칙의 고점 거리 재료 · 없으면 빈 사전).
+        close_by_day: UTC 일 → 종가(같은 재료).
     """
 
     symbol: str
     quote_by_day: Mapping[date, float]
     is_coin: bool = True
     is_perpetual: bool = True
+    high_by_day: Mapping[date, float] = field(default_factory=dict[date, float])
+    close_by_day: Mapping[date, float] = field(default_factory=dict[date, float])
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +265,8 @@ class UniverseSnapshot:
         alive: 살아 있는 심볼(정렬).
         boundary_gaps: `{경계 순위: 그 순위와 다음 순위의 상대 차}`.
         legs: `{다리: 심볼들(정렬)}`.
+        weak: `{다리: {심볼: 고점 거리}}` — 약한 반 규칙 다리의 모집단 값
+            (왜 이 목록인가를 남긴다 · T1162 ⑦).
     """
 
     quarter: date
@@ -230,6 +279,7 @@ class UniverseSnapshot:
     alive: tuple[str, ...]
     boundary_gaps: Mapping[int, float]
     legs: Mapping[str, tuple[str, ...]] = field(default_factory=dict[str, tuple[str, ...]])
+    weak: Mapping[str, Mapping[str, float]] = field(default_factory=dict[str, Mapping[str, float]])
 
 
 def quarter_start(day: date) -> date:
@@ -330,6 +380,85 @@ def alive_of(facts: Iterable[SymbolFacts], q: date, rule: RankRule) -> frozenset
     )
 
 
+def high_distance(row: SymbolDaily, q: date, days: int, gap_days: int) -> float | None:
+    """분기 첫날 **전날** 종가의 `days` 일 고점 거리(전날 종가 ÷ 앞 `days` 일 고가 최고 - 1).
+
+    연구 `t640_short_universe.weak_vals` 의 `a2` 와 같은 식이다(T1074 · T1094 `DYHM`):
+    d0 = q - 1 일 · 그 날이 없으면 앞쪽 `gap_days` 일 안의 가장 가까운 날(i) ·
+    d0 - `days` 일도 같게(j) · 고가 최고 = 날 (j, i] 의 고가 · j < i 여야 한다.
+    거래대금이 0 이하인 날은 봉이 없는 날로 친다.
+    🔴 q 이후 봉은 안 본다 — 값은 분기 첫날 전에 정해진다.
+
+    Args:
+        row: 심볼 하나의 일봉.
+        q: 분기 첫날.
+        days: 고점 창(일).
+        gap_days: 날 자리를 찾을 때 허용하는 빈 날 수.
+
+    Returns:
+        고점 거리(음수일수록 약함). 날이 모자라거나(상장 뒤 `days` 일이 안 됨) 값을 못 내면 None.
+    """
+    have = sorted(
+        d
+        for d, v in row.quote_by_day.items()
+        if v > 0 and d < q and d in row.high_by_day and d in row.close_by_day
+    )
+    if not have:
+        return None
+    d0 = q - timedelta(days=1)
+
+    def at(day: date) -> int:
+        """날 자리.
+
+        Args:
+            day: 찾는 날.
+
+        Returns:
+            그 날 또는 앞쪽 `gap_days` 안의 가장 가까운 날 번호(없으면 -1).
+        """
+        k = bisect.bisect_right(have, day) - 1
+        return -1 if k < 0 or (day - have[k]).days > gap_days else k
+
+    i = at(d0)
+    j = at(d0 - timedelta(days=days))
+    if i < 0 or not 0 <= j < i:
+        return None
+    peak = max(row.high_by_day[d] for d in have[j + 1 : i + 1])
+    if not peak > 0:
+        return None
+    return row.close_by_day[have[i]] / peak - 1
+
+
+def weak_values(
+    daily: Iterable[SymbolDaily], q: date, cfg: UniverseConfig
+) -> dict[tuple[int, int], dict[str, float]]:
+    """약한 반 규칙 다리가 쓰는 고점 거리 — `(weak_days, weak_gap_days)` 마다 `{심볼: 값}`.
+
+    Args:
+        daily: 심볼들의 일봉.
+        q: 분기 첫날.
+        cfg: 설정.
+
+    Returns:
+        규칙 다리가 없으면 빈 사전.
+    """
+    keys = {
+        (leg.weak_days, leg.weak_gap_days) for leg in cfg.legs.values() if leg.rule in _WEAK_RULES
+    }
+    if not keys:
+        return {}
+    rows = list(daily)
+    out: dict[tuple[int, int], dict[str, float]] = {}
+    for days, gap in sorted(keys):
+        got: dict[str, float] = {}
+        for row in rows:
+            v = high_distance(row, q, days, gap)
+            if v is not None and math.isfinite(v):
+                got[row.symbol] = v
+        out[(days, gap)] = got
+    return out
+
+
 def _seeded_sample(pool: Sequence[str], n: int, seed: str) -> frozenset[str]:
     """모집단(정렬됨)에서 정해진 씨앗으로 n 개 — 전역 난수를 건드리지 않는다 (규칙 #5)."""
     return frozenset(random.Random(seed).sample(list(pool), min(n, len(pool))))
@@ -361,8 +490,30 @@ def _pool_of(
     )
 
 
+def weak_half(pool: Sequence[str], values: Mapping[str, float]) -> frozenset[str]:
+    """모집단에서 고점 거리가 낮은(약한) 반 — 값 있는 심볼 n 개 가운데 앞 `n // 2`(값 · 이름 순).
+
+    연구 `weak_pick(..., half=True)` 와 같다 — 값 없는 심볼은 세지도 채우지도 않는다.
+
+    Args:
+        pool: 모집단(정렬).
+        values: `{심볼: 고점 거리}`.
+
+    Returns:
+        약한 반.
+    """
+    have = {s: values[s] for s in pool if s in values}
+    order = sorted(have, key=lambda s: (have[s], s))
+    return frozenset(order[: len(order) // 2])
+
+
 def legs_of(
-    cfg: UniverseConfig, q: date, names: tuple[str, ...], alive: frozenset[str]
+    cfg: UniverseConfig,
+    q: date,
+    names: tuple[str, ...],
+    alive: frozenset[str],
+    weak: Mapping[tuple[int, int], Mapping[str, float]] | None = None,
+    weak_used: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """순위 · 살아 있음에서 다리별 목록을 낸다.
 
@@ -371,9 +522,15 @@ def legs_of(
         q: 분기 첫날.
         names: 순위 심볼(높은 순).
         alive: 살아 있는 심볼.
+        weak: `weak_values` 의 결과 — 약한 반 규칙 다리에만 쓴다.
+        weak_used: 넘기면 약한 반 다리마다 모집단의 값을 채운다(기록용).
 
     Returns:
         `{다리: 심볼들(정렬)}`.
+
+    Raises:
+        UniverseDataError: 약한 반 규칙 다리가 있는데 그 값이 없을 때
+            (조용히 다른 목록을 내지 않는다).
     """
     out: dict[str, tuple[str, ...]] = {}
     samples: dict[str, frozenset[str]] = {}
@@ -382,10 +539,20 @@ def legs_of(
             out[name] = tuple(sorted(leg.symbols))
             continue
         if leg.rule == "top":
-            out[name] = tuple(sorted(names[: leg.n]))
+            out[name] = tuple(sorted(names[leg.skip_top : leg.skip_top + leg.n]))
             continue
         anchor = _anchor_of(leg, cfg, names)
-        if leg.rule in _SAMPLE_RULES:
+        if leg.rule in _WEAK_RULES:
+            vals = (weak or {}).get((leg.weak_days, leg.weak_gap_days))
+            if vals is None:
+                raise UniverseDataError(f"{q} 다리 {name} — 고점 거리 재료가 없다")
+            pool = _pool_of(leg, cfg, names, alive, anchor, samples)
+            picked = weak_half(pool, vals)
+            if weak_used is not None:
+                weak_used[name] = {s: vals[s] for s in pool if s in vals}
+            samples[name] = picked
+            members = picked | anchor
+        elif leg.rule in _SAMPLE_RULES:
             pool = _pool_of(leg, cfg, names, alive, anchor, samples)
             picked = _seeded_sample(pool, leg.n, f"{cfg.seed_tag}|{q.isoformat()}|{leg.salt}")
             samples[name] = picked
@@ -398,27 +565,39 @@ def legs_of(
     return out
 
 
-def _input_digest(facts: Iterable[SymbolFacts]) -> str:
-    raw = json.dumps(
+def _input_digest(
+    facts: Iterable[SymbolFacts],
+    weak: Mapping[tuple[int, int], Mapping[str, float]] | None = None,
+) -> str:
+    body: list[Any] = [
         [
-            [
-                f.symbol,
-                repr(f.quote_sum),
-                f.days_in_window,
-                None if f.last_day is None else f.last_day.isoformat(),
-                f.recent_days,
-                f.is_coin,
-                f.is_perpetual,
-            ]
-            for f in sorted(facts, key=lambda f: f.symbol)
-        ],
-        ensure_ascii=False,
-    )
+            f.symbol,
+            repr(f.quote_sum),
+            f.days_in_window,
+            None if f.last_day is None else f.last_day.isoformat(),
+            f.recent_days,
+            f.is_coin,
+            f.is_perpetual,
+        ]
+        for f in sorted(facts, key=lambda f: f.symbol)
+    ]
+    if weak:
+        # T1162 ⑦ — 고점 거리도 입력이다(값이 바뀌면 다른 목록). 없으면 옛 지문 그대로.
+        body.append(
+            {
+                f"{days}:{gap}": [[s, repr(v)] for s, v in sorted(vals.items())]
+                for (days, gap), vals in sorted(weak.items())
+            }
+        )
+    raw = json.dumps(body, ensure_ascii=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def universe_from_facts(
-    facts: Sequence[SymbolFacts], q: date, cfg: UniverseConfig
+    facts: Sequence[SymbolFacts],
+    q: date,
+    cfg: UniverseConfig,
+    weak: Mapping[tuple[int, int], Mapping[str, float]] | None = None,
 ) -> UniverseSnapshot:
     """사실에서 한 분기의 우주를 낸다.
 
@@ -426,12 +605,14 @@ def universe_from_facts(
         facts: `facts_of` 의 결과.
         q: 분기 첫날.
         cfg: 설정.
+        weak: `weak_values` 의 결과(약한 반 규칙 다리가 있을 때만 필요).
 
     Returns:
         스냅샷.
 
     Raises:
         UniverseDataError: 순위 종목이 `min_ranked` 보다 적다 — 이전 목록을 유지할 일이다.
+            약한 반 규칙 다리의 재료가 없을 때도.
         ValueError: q 가 분기 첫날이 아닐 때.
     """
     _require_quarter(q)
@@ -446,23 +627,44 @@ def universe_from_facts(
         for k in BOUNDARY_RANKS
         if len(values) > k and values[k - 1] > 0
     }
+    used: dict[str, dict[str, float]] = {}
+    legs = legs_of(cfg, q, names, alive, weak, used)
     return UniverseSnapshot(
         quarter=q,
         profile=cfg.profile,
         seed_tag=cfg.seed_tag,
         rule_digest=cfg.digest(),
-        input_digest=_input_digest(facts),
+        input_digest=_input_digest(facts, weak),
         ranked=names,
         ranked_quote=values,
         alive=tuple(sorted(alive)),
         boundary_gaps=gaps,
-        legs=legs_of(cfg, q, names, alive),
+        legs=legs,
+        weak=used,
     )
 
 
 def universe_for(daily: Iterable[SymbolDaily], q: date, cfg: UniverseConfig) -> UniverseSnapshot:
-    """일봉 표에서 한 분기의 우주를 낸다 — `facts_of` + `universe_from_facts`."""
-    return universe_from_facts(facts_of(daily, q, cfg.rank), q, cfg)
+    """일봉 표에서 한 분기의 우주를 낸다 — `facts_of` + `weak_values` + `universe_from_facts`.
+
+    Args:
+        daily: 심볼들의 일봉.
+        q: 분기 첫날.
+        cfg: 설정.
+
+    Returns:
+        스냅샷.
+
+    Raises:
+        UniverseDataError: 순위 종목이 모자라거나 약한 반 규칙의 고가 · 종가 재료가 통째로 없을 때.
+    """
+    rows = list(daily)
+    weak = weak_values(rows, q, cfg)
+    for key, vals in weak.items():
+        if not vals:
+            # 고가 · 종가 재료가 통째로 빠졌다 — 조용히 "위 6 만" 의 목록을 내지 않는다(규칙 #8)
+            raise UniverseDataError(f"{q} 고점 거리 {key} 재료가 하나도 없다")
+    return universe_from_facts(facts_of(rows, q, cfg.rank), q, cfg, weak or None)
 
 
 def _names(raw: object, quote: str, where: str) -> frozenset[str]:
@@ -496,11 +698,26 @@ def _leg_rule(name: str, raw: object) -> LegRule:
         require_alive=bool(body.get("require_alive", False)),
         salt=str(body.get("salt", "")),
         symbols=_str_tuple(body.get("symbols"), f"{name}.symbols"),
+        skip_top=int(body.get("skip_top", 0)),
+        weak_days=int(body.get("weak_days", 0)),
+        weak_gap_days=int(body.get("weak_gap_days", 0)),
     )
     if rule == "static":
         if not leg.symbols:
             raise UniverseConfigError(f"다리 {name} — static 인데 symbols 가 없다")
         return leg
+    if leg.skip_top < 0 or (leg.skip_top and rule != "top"):
+        raise UniverseConfigError(f"다리 {name} — skip_top 은 top 규칙에서 0 이상만")
+    if rule in _WEAK_RULES:
+        if leg.weak_days <= 0 or leg.weak_gap_days < 0 or leg.pool_top <= 0:
+            raise UniverseConfigError(
+                f"다리 {name} — 약한 반 규칙에 weak_days · weak_gap_days · pool_top 이 없다"
+            )
+        if not leg.anchor:
+            raise UniverseConfigError(f"다리 {name} — anchor 가 없다")
+        return leg
+    if leg.weak_days or leg.weak_gap_days:
+        raise UniverseConfigError(f"다리 {name} — weak_days 는 약한 반 규칙에서만")
     if leg.n <= 0:
         raise UniverseConfigError(f"다리 {name} — n 이 0 이하다")
     if rule in _ANCHOR_RULES and not leg.anchor:

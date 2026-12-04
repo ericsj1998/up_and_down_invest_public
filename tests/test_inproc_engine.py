@@ -65,17 +65,36 @@ def test_factory_adds_the_universe_job_and_runs_it_soon() -> None:
     kinds = set(fund_announcement_kinds(books))
     listed: set[str] = set()
     supplied: set[str] = set()
+    onset: set[str] = set()
     if kinds:
         from updown.analysis.listings import load_listing_rules
+        from updown.analysis.market_onset import load_onset_rules
         from updown.analysis.supply_schedule import load_supply_rules
 
         listed = kinds & set(load_listing_rules())
         # T1057 — 공급 일정 갈래(설정 `supply_events`)는 `supply_events` 잡이 맡는다
         supplied = kinds & set(load_supply_rules())
-    announced = {"announcements"} if kinds - listed - supplied else set[str]()
+        # T1060 · T1162 ⑤ — 시장 발동 갈래(설정 `market_events`)는 `market_events` 잡이 맡는다
+        onset = kinds & set(load_onset_rules())
+    announced = {"announcements"} if kinds - listed - supplied - onset else set[str]()
     announced |= {"listing_events"} if listed else set[str]()
     announced |= {"supply_events"} if supplied else set[str]()
-    assert set(jobs) == {"resource_beat", "universe_snapshot"} | breadth | ranked | announced
+    announced |= {"market_events"} if onset else set[str]()
+    # T1060 — 정산 펀딩 잡도 시장 일부 확정(`market_lock`)을 선언한 매매법이 있을 때만
+    from updown.orchestration.rebalancer.funding_job import funding_rules_of
+
+    funding = {"funding_settles"} if funding_rules_of(books) else set[str]()
+    assert (
+        set(jobs)
+        == {
+            "resource_beat",
+            "universe_snapshot",
+        }
+        | breadth
+        | ranked
+        | announced
+        | funding
+    )
     assert isinstance(first, datetime)
     assert first < datetime.now(UTC) + timedelta(seconds=UNIVERSE_RUN_SOON_S + 5)
 

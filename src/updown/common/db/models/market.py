@@ -139,6 +139,26 @@ class MarketBreadthDay(Base):
     computed_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
 
 
+class MarketFundingSettle(Base):
+    """정산 한 번의 **전 종목 펀딩 가운데값** 한 줄 — 시장 펀딩 순위의 재료 (T1060).
+
+    Note:
+        `market` = `FundingRankRule.table_market`(원천 · 정산 격자). `median` = 그 정산 코인 무기한
+        펀딩(정산 간격으로 나눠 격자 기준 % 로 맞춤)의 가운데값 · `symbols` = 그 값에 든 종목 수
+        (순위가 종목 수 하한으로 거른다). 평균 · 순위는 읽을 때 낸다(`analysis.indicators.
+        market_lock.funding_ranks`). 값은 부동소수 셈의 정확한 십진 표현이다(연구 표와 같은 셈 ·
+        자릿수 제한 없는 numeric). 같은 정산은 한 번만 적고 고치지 않는다(재현).
+    """
+
+    __tablename__ = "market_funding_settles"
+
+    market: Mapped[str] = mapped_column(primary_key=True)
+    settled_at: Mapped[datetime] = mapped_column(primary_key=True)
+    median: Mapped[Decimal | None] = mapped_column(sa.Numeric())
+    symbols: Mapped[int]
+    computed_at: Mapped[datetime] = mapped_column(server_default=sa.func.now())
+
+
 class AnnouncementEvent(Base):
     """거래소 공지 사건 한 줄 — 공지 갈래 · 기초 자산 이름마다 **가장 이른 공지 하나** (T1045).
 

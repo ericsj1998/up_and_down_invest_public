@@ -34,6 +34,9 @@ from updown.analysis.playbook.types import (
     BrakeRelease,
     BreadthCap,
     ClusterRiskCap,
+    CoinFundingLock,
+    CoinLock,
+    CoinRsiLock,
     ConflictAction,
     ConflictRule,
     ConflictSide,
@@ -44,6 +47,8 @@ from updown.analysis.playbook.types import (
     EntryLimit,
     EntryRiskGuard,
     EventWindow,
+    FundingRankRule,
+    MarketLock,
     NewHighTilt,
     OpenBarAdd,
     PeerOpenBoost,
@@ -62,6 +67,8 @@ from updown.analysis.playbook.types import (
     RefVolPct,
     RefVolRank,
     RelLag,
+    RoomTilt,
+    SameBarRank,
     SmaTilt,
     TrailAfterR,
     VolTarget,
@@ -843,6 +850,142 @@ def open_bar_add(raw: object, name: str, *, full_ride: bool = True) -> OpenBarAd
         raise PlaybookConfigError(f"{where} — {exc}") from exc
 
 
+def market_lock(raw: object, name: str, *, full_ride: bool = True) -> MarketLock:
+    """시장 상태 일부 확정 한 줄 (T1060).
+
+    꼴: `{frac, check_hours, rank_max, ref_hours, ref_rise, funding: {source, settle_hours,
+    min_symbols, avg, window_days, min_history}}`.
+
+    Args:
+        raw: 선언 값.
+        name: 오류 메시지에 쓸 위치.
+        full_ride: 같은 매매법이 반익 없이 끝까지 가는가.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 칸이 빠졌거나 · 모르는 칸이 있거나 · 값이 범위 밖이거나 · 반익이 있는
+            매매법인 경우(원장의 반익 칸을 같이 쓴다 — 두 길이 한 칸을 다투면 한쪽이 조용히 빠진다).
+    """
+    where = f"{name}.market_lock"
+    if not full_ride:
+        raise PlaybookConfigError(f"{where} — 일부 확정은 반익 없는(full_ride) 매매법에만 켠다")
+    body = _declared_body(
+        raw,
+        where,
+        frozenset({"frac", "check_hours", "rank_max", "ref_hours", "ref_rise", "funding"}),
+    )
+    inner = _declared_body(
+        body.get("funding"),
+        f"{where}.funding",
+        frozenset({"source", "settle_hours", "min_symbols", "avg", "window_days", "min_history"}),
+    )
+    try:
+        return MarketLock(
+            frac=Decimal(str(body["frac"])),
+            check_hours=int(str(body["check_hours"])),
+            rank_max=Decimal(str(body["rank_max"])),
+            ref_hours=int(str(body["ref_hours"])),
+            ref_rise=Decimal(str(body["ref_rise"])),
+            funding=FundingRankRule(
+                source=str(inner["source"]),
+                settle_hours=int(str(inner["settle_hours"])),
+                min_symbols=int(str(inner["min_symbols"])),
+                avg=int(str(inner["avg"])),
+                window_days=int(str(inner["window_days"])),
+                min_history=int(str(inner["min_history"])),
+            ),
+        )
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_COIN_LOCK_KEYS = {
+    "funding_up": frozenset(
+        {"name", "kind", "frac", "check_hours", "first_on"}
+        | {"ret_hours", "ret_min", "fund_hours", "fund_source"}
+    ),
+    "rsi_low": frozenset(
+        {"name", "kind", "frac", "check_hours", "first_on"}
+        | {"rsi_timeframe", "rsi_period", "rsi_max"}
+    ),
+}
+
+
+def coin_locks(raw: object, name: str, *, full_ride: bool = True) -> tuple[CoinLock, ...]:
+    """코인 상태 잠그기 열 (T1060 · 둘째 · 셋째 잠그기).
+
+    꼴: `[{name, kind: funding_up, frac, check_hours, first_on, ret_hours, ret_min, fund_hours,
+    fund_source}, {name, kind: rsi_low, frac, check_hours, first_on, rsi_timeframe, rsi_period,
+    rsi_max}, …]` — 같은 점검 시각에는 이 차례로 본다.
+
+    Args:
+        raw: 선언 값(열).
+        name: 오류 메시지에 쓸 위치.
+        full_ride: 같은 매매법이 반익 없이 끝까지 가는가.
+
+    Returns:
+        선언 열.
+
+    Raises:
+        PlaybookConfigError: 열이 아니거나 · 칸이 빠졌거나 · 모르는 칸 · 꼴 · 이름이 겹치거나 ·
+            값이 범위 밖이거나 · 반익이 있는 매매법인 경우.
+    """
+    where = f"{name}.coin_locks"
+    if not full_ride:
+        raise PlaybookConfigError(f"{where} — 일부 확정은 반익 없는(full_ride) 매매법에만 켠다")
+    if not isinstance(raw, list):
+        raise PlaybookConfigError(f"{where} — 열이어야 한다")
+    out: list[CoinLock] = []
+    for index, item in enumerate(cast("list[object]", raw)):
+        at = f"{where}[{index}]"
+        kind = str(_mapping(item, at).get("kind", ""))
+        keys = _COIN_LOCK_KEYS.get(kind)
+        if keys is None:
+            raise PlaybookConfigError(f"{at} — 모르는 꼴 {kind!r}(funding_up · rsi_low)")
+        body = _declared_body(item, at, keys)
+        try:
+            lock_name = str(body["name"])
+            frac = Decimal(str(body["frac"]))
+            check_hours = int(str(body["check_hours"]))
+            first_on = _flag(body["first_on"], f"{at}.first_on")
+            if kind == "funding_up":
+                lock: CoinLock = CoinFundingLock(
+                    name=lock_name,
+                    frac=frac,
+                    check_hours=check_hours,
+                    first_on=first_on,
+                    ret_hours=int(str(body["ret_hours"])),
+                    ret_min=Decimal(str(body["ret_min"])),
+                    fund_hours=int(str(body["fund_hours"])),
+                    fund_source=str(body["fund_source"]),
+                )
+            else:
+                lock = CoinRsiLock(
+                    name=lock_name,
+                    frac=frac,
+                    check_hours=check_hours,
+                    first_on=first_on,
+                    frame=Timeframe(str(body["rsi_timeframe"])),
+                    period=int(str(body["rsi_period"])),
+                    rsi_max=Decimal(str(body["rsi_max"])),
+                )
+        except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+            raise PlaybookConfigError(f"{at} — {exc}") from exc
+        if any(other.name == lock.name for other in out):
+            raise PlaybookConfigError(f"{at} — 이름 {lock.name!r} 이 겹친다")
+        out.append(lock)
+    return tuple(out)
+
+
+def _flag(raw: object, where: str) -> bool:
+    """참 · 거짓 칸 — YAML 불만 받는다(문자열 "false" 가 참으로 읽히지 않게)."""
+    if not isinstance(raw, bool):
+        raise PlaybookConfigError(f"{where} — true · false 여야 한다: {raw!r}")
+    return raw
+
+
 def _trail_after_r(raw: object, name: str) -> TrailAfterR:
     """R 배 뒤 따라가는 손절.
 
@@ -1046,6 +1189,69 @@ def bar_tilts(raw: object, name: str) -> tuple[BarTilt, ...]:
     return tuple(out)
 
 
+_SAME_BAR_RANK_KEYS = frozenset({"timeframe", "lookback_bars", "wait_s"})
+
+
+def same_bar_rank(raw: object, name: str) -> SameBarRank:
+    """같은 신호 봉 진입 차례 한 줄 (T1162 ⑥).
+
+    예: `{timeframe: 1h, lookback_bars: 2880, wait_s: "8"}`.
+
+    Args:
+        raw: 선언 값(사전).
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 모르는 칸 · 빠진 칸 · 값이 범위 밖인 경우.
+    """
+    where = f"{name}.same_bar_rank"
+    body = _declared_body(raw, where, _SAME_BAR_RANK_KEYS)
+    try:
+        return SameBarRank(
+            timeframe=Timeframe(str(body["timeframe"])),
+            lookback_bars=int(body["lookback_bars"]),
+            wait_s=Decimal(str(body["wait_s"])),
+        )
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_ROOM_TILT_KEYS = frozenset({"timeframe", "high", "mult", "pivot_k", "band_sigma", "min_bars"})
+
+
+def room_tilt(raw: object, name: str) -> RoomTilt:
+    """숏 앵커드 VWAP 아래 띠 깬 정도 기울임 한 줄 (T1162 ⑪).
+
+    예: `{timeframe: 4h, high: "<문턱>", mult: "1.5", pivot_k: 3, band_sigma: "1", min_bars: 61}`.
+
+    Args:
+        raw: 선언 값(사전).
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 모르는 칸 · 빠진 칸 · 값이 범위 밖인 경우.
+    """
+    where = f"{name}.room_tilt"
+    body = _declared_body(raw, where, _ROOM_TILT_KEYS)
+    try:
+        return RoomTilt(
+            timeframe=Timeframe(str(body["timeframe"])),
+            high=Decimal(str(body["high"])),
+            mult=Decimal(str(body["mult"])),
+            pivot_k=int(body.get("pivot_k", 3)),
+            band_sigma=Decimal(str(body.get("band_sigma", "1"))),
+            min_bars=int(body.get("min_bars", 61)),
+        )
+    except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
 def size_windows(raw: object, name: str) -> DateWindows:
     """날짜 창 크기 (T389 · G2).
 
@@ -1162,6 +1368,24 @@ def _positive_int(body: Mapping[str, object], key: str, name: str) -> int | None
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         raise PlaybookConfigError(f"{name}.{key} {raw!r} — 1 이상의 정수여야 한다")
     return raw
+
+
+def _positive_decimal(body: Mapping[str, object], key: str, name: str) -> Decimal | None:
+    """양의 십진수 한 줄 — `take_profit_r`(R 배 고정 익절 · T1162).
+
+    Raises:
+        PlaybookConfigError: 수가 아니거나 0 이하인 경우(조용히 끄지 않는다 · 규칙 #8).
+    """
+    raw = body.get(key)
+    if raw is None:
+        return None
+    try:
+        value = Decimal(str(raw))
+    except (ArithmeticError, ValueError) as exc:
+        raise PlaybookConfigError(f"{name}.{key} {raw!r} — 수여야 한다") from exc
+    if isinstance(raw, bool) or not value.is_finite() or value <= 0:
+        raise PlaybookConfigError(f"{name}.{key} {raw!r} — 0 보다 큰 수여야 한다")
+    return value
 
 
 def _atr_trail_exit(body: Mapping[str, object], name: str) -> AtrTrailExit | None:
@@ -1361,6 +1585,7 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         else Decimal(str(body["breakeven_after_r"]))
                     ),
                     trail_exit_atr_long=_atr_trail_exit(body, f"playbooks.{name}"),
+                    take_profit_r=_positive_decimal(body, "take_profit_r", f"playbooks.{name}"),
                     trail_exit_pct_long=(
                         None
                         if body.get("trail_exit_pct_long") is None
@@ -1478,6 +1703,24 @@ def _parse_declared(declared: object) -> list[Playbook]:
                             full_ride=bool(body.get("full_ride", False)),
                         )
                     ),
+                    market_lock=(
+                        None
+                        if body.get("market_lock") is None
+                        else market_lock(
+                            body["market_lock"],
+                            f"playbooks.{name}",
+                            full_ride=bool(body.get("full_ride", False)),
+                        )
+                    ),
+                    coin_locks=(
+                        ()
+                        if body.get("coin_locks") is None
+                        else coin_locks(
+                            body["coin_locks"],
+                            f"playbooks.{name}",
+                            full_ride=bool(body.get("full_ride", False)),
+                        )
+                    ),
                     new_high_tilt=(
                         None
                         if body.get("new_high_tilt") is None
@@ -1497,6 +1740,16 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         ()
                         if body.get("bar_tilts") is None
                         else bar_tilts(body["bar_tilts"], f"playbooks.{name}")
+                    ),
+                    room_tilt=(
+                        None
+                        if body.get("room_tilt") is None
+                        else room_tilt(body["room_tilt"], f"playbooks.{name}")
+                    ),
+                    same_bar_rank=(
+                        None
+                        if body.get("same_bar_rank") is None
+                        else same_bar_rank(body["same_bar_rank"], f"playbooks.{name}")
                     ),
                     size_windows=(
                         None

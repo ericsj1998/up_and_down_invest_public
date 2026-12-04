@@ -78,6 +78,38 @@ def _ms_at(moment: datetime) -> int:
     return int(moment.astimezone(UTC).timestamp() * 1000)
 
 
+def parse_daily_bars(rows: list[Any], q: date) -> dict[date, tuple[float, float, float]]:
+    """Klines 1d 응답 → `{UTC 날: (거래대금, 고가, 종가)}` — q 전에 닫힌 봉만.
+
+    거래대금은 순위 재료 · 고가 · 종가는 약한 반 규칙의 고점 거리 재료
+    (T1162 ⑦ · 같은 응답이라 호출이 늘지 않는다).
+
+    Args:
+        rows: `/fapi/v1/klines` 응답 배열
+            (열 0 = 시작 ms · 2 = 고가 · 4 = 종가 · 6 = 마감 ms · 7 = quote volume).
+        q: 분기 첫날.
+
+    Returns:
+        닫힌 일봉의 값.
+
+    Raises:
+        UniverseSourceError: 행 모양이 틀렸을 때(조용히 건너뛰지 않는다).
+    """
+    cut = _ms(q)
+    out: dict[date, tuple[float, float, float]] = {}
+    for raw in rows:
+        try:
+            row = cast("list[Any]", raw)
+            open_ms, close_ms, quote = int(row[0]), int(row[6]), float(row[7])
+            high, close = float(row[2]), float(row[4])
+        except (TypeError, ValueError, IndexError) as exc:
+            raise UniverseSourceError(f"klines 행 모양이 틀렸다: {raw!r:.80}") from exc
+        if close_ms >= cut:
+            continue
+        out[datetime.fromtimestamp(open_ms / 1000, tz=UTC).date()] = (quote, high, close)
+    return out
+
+
 def parse_daily_quotes(rows: list[Any], q: date) -> dict[date, float]:
     """Klines 1d 응답 → `{UTC 날: 결제 통화 거래대금}` — q 전에 닫힌 봉만.
 
@@ -340,6 +372,100 @@ class BinanceUniverseSource:
             return None
         return got[1], got[2]
 
+    async def funding_symbols(self) -> tuple[str, ...]:
+        """코인 무기한 · 결제 USDT 심볼 전부(상태 무관 · 이름 글자 무관) — 정산 펀딩 모집단 (T1060).
+
+        Returns:
+            이름 순 심볼들.
+
+        Raises:
+            UniverseSourceError: 목록을 못 받았을 때(부분 목록을 돌려주지 않는다).
+
+        Note:
+            `listed_symbols` 와 달리 ASCII 가 아닌 이름도 넣는다 — 펀딩 모집단은 그 정산에 펀딩이
+            있던 코인 무기한 전부다(연구 표와 같은 모집단 · 이름 끝 `USDT` 만 본다).
+        """
+        return tuple(
+            s.symbol
+            for s in await self.perpetual_symbols()
+            if s.is_coin_perpetual and s.quote_asset == "USDT" and s.symbol.endswith("USDT")
+        )
+
+    async def funding_excluded(self) -> tuple[str, ...]:
+        """코인 무기한이 **아닌** USDT-M 심볼(지수 · 전통 자산) — 아카이브에서 뺀다 (T1060).
+
+        Returns:
+            이름 순 심볼들. 지금 목록에 없는(오래전 폐지) 심볼은 모른다 — 부르는 쪽이 코인으로 본다
+            (전통 자산 무기한은 최근 상품이라 지금 목록에 있다).
+
+        Raises:
+            UniverseSourceError: 목록을 못 받았을 때.
+        """
+        return tuple(s.symbol for s in await self.perpetual_symbols() if not s.is_coin_perpetual)
+
+    async def funding_history(
+        self, symbol: str, start: datetime, end: datetime
+    ) -> list[tuple[datetime, Decimal]]:
+        """심볼 하나의 `[start, end]` 정산 펀딩 `(정산 시각 · 요율)` — 오름차순 (T1060).
+
+        Args:
+            symbol: 바이낸스 이름.
+            start: 첫 정산(포함 · UTC).
+            end: 마지막 정산(포함 · UTC).
+
+        Returns:
+            정산 열. 상장 전 · 폐지 뒤 · 상태 때문에 거절된 심볼은 빈 열(정상).
+
+        Raises:
+            UniverseSourceError: 재시도 뒤에도 못 받았거나 행 모양이 틀렸을 때.
+
+        Note:
+            `/fapi/v1/fundingRate` — 한 요청 최대 1,000 건이라 이어 받는다. 정산 시각은 거래소가 몇
+            ms 늦게 찍는 일이 있어 분 단위로 맞춘다(연구 자료와 같게). 이 길의 호출 한도는 IP 마다
+            5 분 500 번이다 — 부르는 쪽이 `pace_s` 를 그에 맞춘다(작업 설정).
+        """
+        cursor, stop = _ms_at(start), _ms_at(end)
+        out: list[tuple[datetime, Decimal]] = []
+        seen: set[datetime] = set()
+        while cursor <= stop:
+            try:
+                body = await self._get(
+                    "/fapi/v1/fundingRate",
+                    {
+                        "symbol": symbol,
+                        "startTime": str(cursor),
+                        "endTime": str(stop),
+                        "limit": "1000",
+                    },
+                )
+            except InvalidSymbolStatusError:
+                self.invalid_status.append(symbol)
+                return out
+            if not isinstance(body, list):
+                raise UniverseSourceError(f"{symbol} fundingRate 모양이 틀렸다")
+            if not body:
+                break
+            last = cursor
+            for raw in body:
+                try:
+                    row = cast("dict[str, Any]", raw)
+                    at_ms = int(row["fundingTime"])
+                    rate = Decimal(str(row["fundingRate"]))
+                except (TypeError, ValueError, KeyError, ArithmeticError) as exc:
+                    raise UniverseSourceError(f"fundingRate 행 모양이 틀렸다: {raw!r:.80}") from exc
+                last = max(last, at_ms)
+                minute = (at_ms + 30_000) // 60_000 * 60_000
+                at = datetime.fromtimestamp(minute / 1000, tz=UTC)
+                if at in seen:
+                    continue
+                seen.add(at)
+                out.append((at, rate))
+            if len(body) < 1000:
+                break
+            cursor = last + 1
+        out.sort(key=lambda item: item[0])
+        return out
+
     async def daily_quotes(self, symbol: str, q: date, lookback_days: int) -> dict[date, float]:
         """심볼 하나의 [q - lookback - 1 일, q) 닫힌 일봉 거래대금.
 
@@ -350,6 +476,24 @@ class BinanceUniverseSource:
 
         Returns:
             `{UTC 날: 거래대금}` — 봉이 없으면 빈 사전(신규 · 폐지 종목은 정상).
+
+        Raises:
+            UniverseSourceError: 재시도 뒤에도 못 받았을 때.
+        """
+        return {d: v[0] for d, v in (await self.daily_bars(symbol, q, lookback_days)).items()}
+
+    async def daily_bars(
+        self, symbol: str, q: date, lookback_days: int
+    ) -> dict[date, tuple[float, float, float]]:
+        """심볼 하나의 [q - lookback - 1 일, q) 닫힌 일봉 — `(거래대금, 고가, 종가)`.
+
+        Args:
+            symbol: 바이낸스 이름.
+            q: 분기 첫날.
+            lookback_days: 순위 창 길이(일).
+
+        Returns:
+            `{UTC 날: (거래대금, 고가, 종가)}` — 봉이 없으면 빈 사전(신규 · 폐지 종목은 정상).
 
         Raises:
             UniverseSourceError: 재시도 뒤에도 못 받았을 때.
@@ -371,7 +515,7 @@ class BinanceUniverseSource:
             return {}
         if not isinstance(body, list):
             raise UniverseSourceError(f"{symbol} klines 모양이 틀렸다")
-        return parse_daily_quotes(body, q)
+        return parse_daily_bars(body, q)
 
     async def last_prices(self) -> dict[str, float]:
         """`{심볼: 최근 체결가}` — 이름 사슬 가격비 검사용.

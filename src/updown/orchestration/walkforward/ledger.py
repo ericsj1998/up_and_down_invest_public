@@ -231,6 +231,54 @@ class HalfBy(StrEnum):
     SIGNAL = "전환 신호"
 
 
+@dataclass(frozen=True, slots=True)
+class LockPart:
+    """잠그기(시장 · 코인 상태 일부 확정) 한 번 — 매매 하나에 잠그기 이름마다 한 줄 (T1060).
+
+    Attributes:
+        rule: 잠그기 이름(`MarketLock.name` · `CoinLock.name`) — 매매당 한 번의 열쇠.
+        at: 점검 시각.
+        price: 점검 시각 종가 — 원장 손익은 이 값이다(반익의 `half_price` 와 같은 규칙).
+        share: 판정 때 선언 몫(그때 **남은** 처음 계약 대비 · 0.5 면 남은 것의 절반).
+        frac: 처음 크기 대비 확정 몫 — 판정 때 `share x 남은 몫`, 거래소에서 팔면 판 계약 ÷ 처음
+            계약으로 고쳐 적는다(원장 손익 = 거래소 손익).
+        sent: 러너가 주문을 **보내려 했다**(응답 전에 죽으면 재시작 뒤 이력을 먼저 묻는다 · #6).
+        contracts: 거래소에서 판 계약 수(0 = 아직 · 모형).
+        fill: 체결 평단(관측 · 라이브만).
+        skipped: 팔지 못하고 건너뛴 까닭(계약이 모자람 · 포지션 없음 · 거듭 체결 0) — 그때 몫은 0
+            이고 그 잠그기는 그 매매에서 쓴 것이다(매매마다 한 번).
+
+    Note:
+        손절은 안 옮긴다(반익반본이 아니다) — 남은 몫이 원래 손절에 닿으면 손절이다(`stop_outcome`).
+    """
+
+    rule: str
+    at: datetime
+    price: Decimal
+    share: Decimal
+    frac: Decimal
+    sent: bool = False
+    contracts: int = 0
+    fill: Decimal | None = None
+    skipped: str | None = None
+
+
+def stop_outcome(record: TradeRecord) -> Outcome:
+    """손절로 끝난 매매의 결과 이름 — 반익 뒤 본절인가, 그냥 손절인가 (T1060).
+
+    Args:
+        record: 손절에 닿은 기록.
+
+    Returns:
+        반익(1차 익절 · 신호)을 했으면 `HALF_BREAKEVEN`(손절이 본절로 올라와 있다). 잠그기
+        (`locks`)는 손절을 안 옮기므로 `STOP_LOSS` 다 — 연속 손절 정지 · 다리 손절 셈이 이 이름을
+        센다.
+    """
+    if record.half_at is not None:
+        return Outcome.HALF_BREAKEVEN
+    return Outcome.STOP_LOSS
+
+
 def plan_fault(record: TradeRecord) -> str:
     """계획 기하가 **성립하는지** 본다.
 
@@ -544,16 +592,57 @@ class TradeRecord:
     청산 뒤 러너가 **청산가 기준으로 다시 적는다**(겹쳐 쌓지 않는다). 원 매매 손익
     (`gain_pct` · `leverage`)은 처음 크기만 센다 — 추가분은 평단 · 계약이 달라 따로 적고
     `_walk_wallet` 이 `realized_adjust` 처럼 더한다. 모형 · 옛 기록은 0."""
+    locks: tuple[LockPart, ...] = ()
+    """잠그기(시장 · 코인 상태 일부 확정 · T1060) 줄 — 적힌 차례 · 잠그기 이름마다 한 번.
+
+    몫 크기(`LiveRunner._share_contracts`) · 펀딩 무게가 판 계약을 빼고, 원장 손익 · 평가는 줄마다
+    `frac` 몫을 그 `price` 에 판 것으로 센다(`average_with`)."""
     note: str = ""
+
+    @property
+    def locked_frac(self) -> Decimal:
+        """잠그기로 판 처음 크기 대비 몫 합(0 ~ 1 미만)."""
+        return sum((part.frac for part in self.locks), Decimal(0))
+
+    @property
+    def locked_contracts(self) -> int:
+        """잠그기로 거래소에서 판 계약 합(라이브 · 재현 모형)."""
+        return sum(part.contracts for part in self.locks)
+
+    def lock_of(self, rule: str) -> LockPart | None:
+        """그 이름의 잠그기 줄 — 없으면 None."""
+        return next((part for part in self.locks if part.rule == rule), None)
+
+    def average_with(self, price: Decimal) -> Decimal:
+        """마지막 몫을 `price` 에 닫았을 때의 **평균 청산가** — 반익 · 잠그기를 반영한다.
+
+        Args:
+            price: 남은 몫의 값(청산가 · 평가 값).
+
+        Returns:
+            잠그기 줄마다 `frac` 몫은 그 `price`, 나머지는 (반익이 있으면 그 절반은 반익가) `price`.
+        """
+        rest = price
+        if self.half_at is not None:
+            taken = self.planned_first if self.half_price is None else self.half_price
+            rest = (taken + price) / Decimal(2)
+        if not self.locks:
+            return rest
+        locked = self.locked_frac
+        done = sum((part.frac * part.price for part in self.locks), Decimal(0))
+        return done + (Decimal(1) - locked) * rest
 
     @property
     def held_exposure(self) -> Decimal:
         """지금 이 매매가 **실제로 들고 있는** 노출 — 총 명목 상한의 입력 (T288 · T308).
 
         Returns:
-            처음 노출(체결 실측이 있으면 실측) + 불타기 노출(체결 실측이 있으면 실측).
+            처음 노출(체결 실측이 있으면 실측) + 불타기 노출(체결 실측이 있으면 실측). 잠그기
+            (T1060)를 했으면 처음 노출에서 판 몫을 뺀다(방이 풀린다 · 불타기 몫은 그대로).
         """
         base = self.filled_leverage if self.filled_leverage is not None else self.leverage
+        if self.locks:
+            base = base * (Decimal(1) - self.locked_frac)
         extra = self.add_filled if self.add_filled is not None else self.add_exposure
         return base + extra
 
@@ -627,13 +716,11 @@ class TradeRecord:
         """
         if self.exit_price is None:
             return None
-        if self.half_at is None:
-            return self.exit_price
         # 🔴 **어느 가격에 덜었는지는 `half_price` 만 안다** (2026-08-19 사고 ③).
         #    계획가로 떨어지는 것은 옛 기록(그 칸이 없던 것)뿐이며, 그때도 목표 도달
         #    반익이면 계획가가 곧 체결가라 옳다. 틀린 것은 **전환 신호** 쪽이었다.
-        taken = self.planned_first if self.half_price is None else self.half_price
-        return (taken + self.exit_price) / Decimal(2)
+        #    T1060 — 잠그기 줄은 줄마다 그 몫 · 그 값(`average_with`).
+        return self.average_with(self.exit_price)
 
     @property
     def realized_rr(self) -> Decimal | None:
@@ -793,6 +880,8 @@ class TradeRecord:
             add_contracts=self.add_contracts,
             add_fill=self.add_fill,
             add_pnl=self.add_pnl,
+            # ⭐ T1060 — 잠그기 줄도 옮긴다(닫힌 뒤에도 몫 · 값 · 판 계약이 남게 · 손익이 쓴다).
+            locks=self.locks,
             # 🔴 2026-09-26 (T309 조사) — 보유 중에 쌓인 값도 옮긴다. 빠져 있어서 **청산하는
             #    순간** 펀딩 비용(`funding_pct` · `funding_paid`) · 재레버 실현(`realized_adjust`) ·
             #    실제 수수료(`fee_actual`) · 실제 노출(`filled_leverage`)이 0 으로 돌아갔다 — 봉인

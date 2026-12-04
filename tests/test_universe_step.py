@@ -117,6 +117,8 @@ def world(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(rb, "_tick", fake_tick)
     monkeypatch.setattr(rb, "_reattach_gate", lambda fund: None)
     monkeypatch.setattr(rb, "_save_fund", lambda fund: None)
+    # 실제 pytest 프로세스 RSS 를 읽으면 시험 수가 늘수록 문턱(750 MB)을 넘어 띄우기가 막힌다 — 고정한다.
+    monkeypatch.setattr(rb, "_rss_mb", lambda: 100.0)
     delisted: set[str] = set()
     closed: list[str] = []
 

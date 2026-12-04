@@ -57,6 +57,7 @@ from updown.orchestration.walkforward.ledger import (
     Actor,
     Direction,
     HalfBy,
+    LockPart,
     Outcome,
     TradeRecord,
     evidence_from_rows,
@@ -84,14 +85,17 @@ def add_to_json(item: TradeRecord) -> JsonDict | None:
     Note:
         🔴 **체결 · 전송 표시 · 손익까지 싣는다.** 판정만 실으면 재시작 뒤 원장은 추가를 잊는다 —
         거래소 포지션이 원장보다 커 보이고(겹침 경보) 추가분 손익이 원장 실현에서 빠진다.
+
+        ⭐ T1060 — 잠그기 줄(`locks` · 판정 · 몫 · 집행)도 같은 덩어리의 `locks` 칸에 싣는다
+        (마이그레이션 없음 · 옛 판은 이 칸을 모르고 지나간다 — 되돌려도 읽기가 안 깨진다).
     """
-    if item.add_at is None and not item.add_broken and not item.add_sent:
+    if item.add_at is None and not item.add_broken and not item.add_sent and not item.locks:
         return None
 
     def text(value: object) -> str | None:
         return None if value is None else str(value)
 
-    return {
+    out: JsonDict = {
         "at": None if item.add_at is None else item.add_at.isoformat(),
         "price": text(item.add_price),
         "frac": str(item.add_frac),
@@ -104,6 +108,22 @@ def add_to_json(item: TradeRecord) -> JsonDict | None:
         "fill": text(item.add_fill),
         "pnl": str(item.add_pnl),
     }
+    if item.locks:
+        out["locks"] = [
+            {
+                "rule": part.rule,
+                "at": part.at.isoformat(),
+                "price": str(part.price),
+                "share": str(part.share),
+                "frac": str(part.frac),
+                "sent": part.sent,
+                "contracts": part.contracts,
+                "fill": text(part.fill),
+                "skipped": part.skipped,
+            }
+            for part in item.locks
+        ]
+    return out
 
 
 def add_from_json(data: JsonDict | None) -> dict[str, Any]:
@@ -123,7 +143,7 @@ def add_from_json(data: JsonDict | None) -> dict[str, Any]:
         return None if value is None else Decimal(str(value))
 
     at = data.get("at")
-    return {
+    out: dict[str, Any] = {
         "add_at": None if at is None else datetime.fromisoformat(str(at)),
         "add_price": dec("price"),
         "add_frac": dec("frac") or Decimal(0),
@@ -136,6 +156,27 @@ def add_from_json(data: JsonDict | None) -> dict[str, Any]:
         "add_fill": dec("fill"),
         "add_pnl": dec("pnl") or Decimal(0),
     }
+    rows = data.get("locks")
+    if isinstance(rows, list):
+        parts: list[LockPart] = []
+        for raw in cast("list[Any]", rows):
+            row = cast("dict[str, Any]", raw)
+            fill = row.get("fill")
+            parts.append(
+                LockPart(
+                    rule=str(row["rule"]),
+                    at=datetime.fromisoformat(str(row["at"])),
+                    price=Decimal(str(row["price"])),
+                    share=Decimal(str(row["share"])),
+                    frac=Decimal(str(row["frac"])),
+                    sent=bool(row.get("sent", False)),
+                    contracts=int(str(row.get("contracts", 0) or 0)),
+                    fill=None if fill is None else Decimal(str(fill)),
+                    skipped=None if row.get("skipped") is None else str(row.get("skipped")),
+                )
+            )
+        out["locks"] = tuple(parts)
+    return out
 
 
 class RunStoreError(RuntimeError):

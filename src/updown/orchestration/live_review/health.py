@@ -154,6 +154,10 @@ FUNNEL_GLOSSARY: dict[str, str] = {
     "quiet_add:": "조용한 불타기",
     "open_add": "개장 점검 봉 더 싣기(T1045 · miss 안 넘음 · not_held 미보유 · unknown 모름)",
     "rank_breadth": "순위 폭 문(T1045 · unknown = 값 모름 → 보류)",
+    "lock:": (
+        "잠그기(T1060 · lock:<이름>:checked 이익 중 대상 점검 · :unknown:* 모름 · "
+        ":small 계약 모자라 건너뜀 · :<다리> 확정)"
+    ),
 }
 
 

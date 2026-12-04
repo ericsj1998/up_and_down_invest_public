@@ -633,7 +633,11 @@ def _wire_market_values(factory: Any) -> None:
         앱이 길을 댄다.
     """
     from updown.orchestration.rebalancer.breadth_job import BreadthParams, MarketCloseStore
-    from updown.orchestration.walkforward.live_runner import set_market_values_reader
+    from updown.orchestration.rebalancer.funding_job import FundingSettleStore
+    from updown.orchestration.walkforward.live_runner import (
+        set_funding_rows_reader,
+        set_market_values_reader,
+    )
 
     if factory is None:
         return
@@ -646,6 +650,13 @@ def _wire_market_values(factory: Any) -> None:
         return None if got is None else (got.breadth, got.lag_ret)
 
     set_market_values_reader(read)
+    # T1060 — 시장 일부 확정의 펀딩 순위 재료(정산 가운데값 · 엔진 작업 `funding_settles` 가 쓴다).
+    funding = FundingSettleStore(factory)
+
+    async def read_funding(market: str, start: Any, end: Any) -> Any:
+        return await funding.rows(market, start, end)
+
+    set_funding_rows_reader(read_funding)
 
 
 def _wire_announcements(factory: Any) -> None:
@@ -665,6 +676,7 @@ def _wire_announcements(factory: Any) -> None:
         load_announce_job_config,
     )
     from updown.orchestration.rebalancer.listing_job import listing_stale_by_kind
+    from updown.orchestration.rebalancer.market_event_job import market_event_stale_by_kind
     from updown.orchestration.rebalancer.supply_job import supply_stale_by_kind
     from updown.orchestration.walkforward.live_runner import set_announcement_reader
 
@@ -673,7 +685,12 @@ def _wire_announcements(factory: Any) -> None:
     store = AnnouncementStore(factory)
     stale_s = load_announce_job_config().stale_s
     # T1057 — 공급 일정 갈래도 하루 한 번 받으므로 그 작업의 `stale_h`
-    by_kind = {**listing_stale_by_kind(), **supply_stale_by_kind()}
+    # T1060 — 시장 발동 갈래는 매시 정한다(그 작업의 `stale_h`)
+    by_kind = {
+        **listing_stale_by_kind(),
+        **supply_stale_by_kind(),
+        **market_event_stale_by_kind(),
+    }
 
     async def read(kinds: Any, symbol: str, now: Any) -> Any:
         return await store.for_symbol(kinds, symbol, now, stale_s, by_kind)

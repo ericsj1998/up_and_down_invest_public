@@ -49,6 +49,7 @@ from updown.marketdata.binance.adapter import BinanceAdapter
 from updown.marketdata.binance.announcements import BinanceAnnouncementSource
 from updown.marketdata.binance.client import LIVE_BASE, BinanceClient
 from updown.marketdata.binance.flow_source import BinanceFlowSource
+from updown.marketdata.binance.funding_archive import BinanceFundingArchive, new_funding_archive
 from updown.marketdata.binance.universe_source import BinanceUniverseSource
 from updown.marketdata.binance.venue import binance_base, binance_ws
 from updown.marketdata.calendar.adapter import CalendarAdapter
@@ -507,6 +508,18 @@ def universe_source(*, pace_s: float = 0.25) -> BinanceUniverseSource:
         (`await source.aclose()`).
     """
     return BinanceUniverseSource(BinanceClient(base_url=LIVE_BASE), pace_s=pace_s)
+
+
+def funding_archive(*, pace_s: float = 0.05) -> BinanceFundingArchive:
+    """바이낸스 USDT-M 정산 펀딩 공개 월간 아카이브 읽기 (T1060 · **조회 경로의 유일한 획득 지점**).
+
+    Args:
+        pace_s: 요청 사이 최소 간격(초).
+
+    Returns:
+        공개 정적 파일 읽개(키 없음 · 폐지 심볼 포함). 부르는 쪽이 닫는다(`await archive.aclose()`).
+    """
+    return new_funding_archive(pace_s=pace_s)
 
 
 def venue_flow_source(*, pace_s: float = 0.2) -> BinanceFlowSource:

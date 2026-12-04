@@ -52,6 +52,7 @@ from updown.analysis.indicators.breadth import (
 from updown.analysis.playbook.types import Playbook
 from updown.analysis.supply_schedule import (
     SEEN_SUFFIX,
+    RankRule,
     SupplyEvent,
     SupplyRule,
     load_supply_rules,
@@ -278,7 +279,7 @@ class RankSource(Protocol):
 
 
 async def rank_members(
-    source: RankSource, rule: SupplyRule, day: date, now: datetime
+    source: RankSource, rule: RankRule, day: date, now: datetime
 ) -> frozenset[str]:
     """판단 날 `day` 의 거래대금 위 `rank_top` 이름들 — 지금(`now`)까지 닫힌 1H 봉으로.
 

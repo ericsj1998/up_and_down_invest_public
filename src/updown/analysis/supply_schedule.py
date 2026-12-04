@@ -24,7 +24,7 @@ from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 import yaml
 
@@ -206,7 +206,36 @@ def rank_symbol(symbol: str | None, names: Collection[str], rule: SupplyRule) ->
     return None
 
 
-def rank_names(names: Iterable[str], rule: SupplyRule) -> frozenset[str]:
+class RankRule(Protocol):
+    """순위 문 정의 — 공급 일정 갈래(`SupplyRule`) · 시장 발동 갈래(`market_onset`) 공용."""
+
+    @property
+    def quote(self) -> str:
+        """순위 거래소 결제 통화(이름 끝)."""
+        ...
+
+    @property
+    def exclude_prefix(self) -> tuple[str, ...]:
+        """셈에서 빼는 이름 앞붙이."""
+        ...
+
+    @property
+    def rank_top(self) -> int:
+        """그날 거래대금 위 몇."""
+        ...
+
+    @property
+    def rank_days(self) -> int:
+        """순위 창 일수."""
+        ...
+
+    @property
+    def rank_min_age_days(self) -> int:
+        """상장 나이 하한(일 · 넘어야 든다)."""
+        ...
+
+
+def rank_names(names: Iterable[str], rule: RankRule) -> frozenset[str]:
     """순위 거래소 이름 가운데 셈에 넣는 것 — 결제 통화로 끝나고 빼는 앞붙이가 아닌 것."""
     return frozenset(
         n
@@ -374,6 +403,7 @@ __all__ = [
     "DAY_S",
     "SEEN_SUFFIX",
     "TYPE_KEY",
+    "RankRule",
     "SupplyEvent",
     "SupplyRule",
     "coin_symbol",

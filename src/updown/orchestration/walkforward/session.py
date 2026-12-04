@@ -37,10 +37,19 @@ from updown.analysis.detectors.base import MarketContext
 from updown.analysis.detectors.registry import SetupRegistry
 from updown.analysis.indicators import snapshot as indicator_snapshot
 from updown.analysis.indicators.adx import adx
+from updown.analysis.indicators.anchored_band import room_below_band
 from updown.analysis.indicators.atr import atr as atr_series
 from updown.analysis.indicators.bands import bollinger
 from updown.analysis.indicators.ma import sma
 from updown.analysis.indicators.macd import macd
+from updown.analysis.indicators.market_lock import (
+    LockVerdict,
+    coin_funding_state,
+    coin_rsi_state,
+    floor_hours,
+    lock_verdict,
+    state_verdict,
+)
 from updown.analysis.indicators.open_bar import latest_open_bar, open_bar_verdict
 from updown.analysis.indicators.reversal import (
     dragonfly,
@@ -50,7 +59,7 @@ from updown.analysis.indicators.reversal import (
     reversal_confirmed,
     spinning,
 )
-from updown.analysis.playbook.types import Playbook
+from updown.analysis.playbook.types import CoinFundingLock, CoinLock, MarketLock, Playbook
 from updown.analysis.structures.box_range import SPAN_COVER, box_span
 from updown.analysis.structures.level_book import build_levels, roles_at
 from updown.analysis.structures.swing import SwingKind, find_pivots
@@ -74,6 +83,7 @@ from updown.decision.risk.merged_liquidation import (
     MergedLiqVerdict,
     check_merged_liquidation,
 )
+from updown.decision.risk.take_profit import r_multiple_target
 from updown.decision.risk.trail_after import trail_after_r_stop
 from updown.decision.sizing import DEFAULT_LEVERAGE_CAP, capped_stop, protect_stop, size_for
 from updown.marketdata.ingest.delta_store import load_bar_deltas
@@ -87,6 +97,7 @@ from updown.orchestration.walkforward.ledger import (
     Direction,
     HalfBy,
     Ledger,
+    LockPart,
     Outcome,
     TradeRecord,
     evidence_rows,
@@ -94,6 +105,7 @@ from updown.orchestration.walkforward.ledger import (
     new_trade_id,
     pin_initial_stop,
     plan_fault,
+    stop_outcome,
 )
 from updown.orchestration.walkforward.order_mapping import has_real_target
 
@@ -864,6 +876,35 @@ class Session:
     세션 자기 시장의 달력(`calendar` · 조기 마감 청산용)과 칸을 따로 둔다 — 코인 판은 24시간
     장이라 `calendar` 가 None 이어야 한다. 🔴 None = 모름 → 더 싣지 않는다(규칙 #8-1).
     """
+    market_lock_ranks: dict[str, tuple[tuple[datetime, Decimal | None], ...]] = field(
+        default_factory=lambda: dict[str, tuple[tuple[datetime, Decimal | None], ...]]()
+    )
+    """시장 펀딩 순위 열 — `표 열쇠(FundingRankRule.table_market) → (정산 시각, 순위)` · 러너 · 재현
+    주입(`market_lock` · T1060).
+
+    세션은 종목 하나만 안다 — 시장 전체 값은 봉과 같은 **사실 입력**이다. 러너는 최근 며칠 정산을
+    넣는다. 🔴 열쇠가 없거나 그 시각 정산 줄이 없으면 모름 → 확정하지 않는다.
+    """
+    market_lock_ref: dict[datetime, Decimal] | None = None
+    """기준 종목(BTC) 1H 종가 — `{봉이 닫힌 시각: 종가}` · 러너 · 재현 주입(`market_lock` · T1060).
+
+    🔴 None 이거나 그 시각 봉이 없으면 모름 → 확정하지 않는다.
+    """
+    lock_retry: bool = False
+    """시장 일부 확정의 입력이 늦게 올 수 있는 판인가(실계좌 러너가 켠다 · T1060).
+
+    켜져 있으면 입력을 몰라 못 본 점검을 끝난 것으로 적지 않고 `lock_waiting` 에 남긴다 — 러너가
+    잠깐 뒤 같은 점검을 다시 건다(정산 직후 그 정산 줄이 몇 초 ~ 몇 분 늦게 적힌다). 꺼져 있으면
+    (봉인 판 · 재현) 모름이 그대로 끝이다.
+    """
+    lock_waiting: datetime | None = None
+    """입력을 몰라 아직 판정하지 못한 잠그기 점검 시각(`lock_retry` 일 때만 · T1060)."""
+    coin_funding: tuple[tuple[datetime, Decimal], ...] | None = None
+    """이 종목의 정산 펀딩 — `(정산 시각, 간격으로 맞춘 % / 8h)` 오름차순 · 러너 · 재현 주입(코인
+    잠그기 `CoinFundingLock` · T1060).
+
+    🔴 None 이면 모름 → 펀딩을 봐야 하는 점검은 확정하지 않는다. 러너는 코인 가격 쪽이 켜질 수 있을
+    때만 받는다(호출량)."""
     ref_vol_sd_pct: Decimal | None = None
     """기준 종목(BTC) 일봉 로그수익 표본 표준편차 % — 러너 주입(T612 SV1 · `entry_ref_vol_off`).
 
@@ -1447,6 +1488,17 @@ class Session:
 
     다시 보지 않으려는 표시일 뿐 — 판정 결과(`add_at`)는 기록에 있다. 재시작으로 비면 같은 점검
     봉을 한 번 더 보고 같은 답을 내며, 늦은 판정은 러너가 `ADD_STALE` 로 버린다."""
+    _lock_seen: dict[tuple[str, str], datetime] = field(
+        default_factory=lambda: dict[tuple[str, str], datetime]()
+    )
+    """잠그기가 이미 판정한 마지막 점검 시각(`(매매, 잠그기 이름)` 별 · T1060).
+
+    다시 보지 않으려는 표시일 뿐 — 확정은 기록(`locks`)에 있고, 처음 켜짐은 앞 점검 시각의
+    **값으로** 다시 셈하므로 재시작으로 비어도 같은 답이 나온다(규칙 #5)."""
+    _lock_noted: set[tuple[str, str, datetime]] = field(
+        default_factory=lambda: set[tuple[str, str, datetime]]()
+    )
+    """모름을 이미 센 `(매매, 잠그기, 점검 시각)` — 러너가 같은 점검을 다시 걸어도 한 번만 센다."""
     flip_on_event: bool = False
     """반대 **돌파 사건**이 뜨면 보유분을 즉시 청산하고 뒤집는다 (T46 ① · 플레이북 플래그).
 
@@ -2501,6 +2553,55 @@ class Session:
             else:
                 self._count(f"bar_tilt:{k}:out")
         return mult
+
+    def _room_tilt_mult(self, book: Playbook, bar: Candle, setup: TradeSetup) -> Decimal:
+        """숏이 최근 바닥 앵커드 VWAP 아래 띠를 이미 깬 정도 크기 기울임(T1162 ⑪ · T1147).
+
+        Args:
+            book: 후보를 낸 매매법.
+            bar: 신호봉(진입 TF 의 방금 닫힌 봉 · `_signal_bar`).
+            setup: 셋업 — 계획 진입가 · 처음 손절(연구 원장의 진입가 · 손절 %와 같은 자).
+
+        Returns:
+            노출 배수. 선언이 없으면 1(동결 · §5.6.2) · 모르면 1.
+
+        Note:
+            `_bar_tilt_mult` 와 같은 봉 규약 — 신호봉이 닫힌 순간까지 닫힌 그 TF 봉들
+            (봉 끝 ≤ 신호봉 끝) · 닫혔어야 할 봉이 아직 안 들어왔으면 모름(`room_tilt:stale`).
+            깔때기 `room_tilt:in · out ·
+            unknown` 도 센다(§1-0s).
+        """
+        rule = book.room_tilt
+        if rule is None:
+            return Decimal(1)
+        if rule.timeframe not in self.feed.timeframes or setup.stop_loss <= setup.avg_entry:
+            self._count("room_tilt:unknown")
+            return Decimal(1)
+        end = bar.ts + frame_span(bar.timeframe)
+        span = frame_span(rule.timeframe)
+        secs = int(span.total_seconds())
+        stamp = int(end.timestamp())
+        due = datetime.fromtimestamp(stamp - stamp % secs, tz=UTC)
+        rows = [c for c in self.feed.judged(rule.timeframe) if c.ts + span <= end]
+        if not rows or rows[-1].ts + span != due:
+            self._count("room_tilt:stale")
+            return Decimal(1)
+        value = room_below_band(
+            rows,
+            entry=setup.avg_entry,
+            stop=setup.stop_loss,
+            pivot_k=rule.pivot_k,
+            band_sigma=rule.band_sigma,
+            min_bars=rule.min_bars,
+        )
+        if value is None:
+            self._count("room_tilt:unknown")
+            return Decimal(1)
+        if rule.holds(value):
+            self._count("room_tilt:in")
+            return rule.mult
+        self._count("room_tilt:out")
+        return Decimal(1)
 
     def _ref_dist_tilt_mult(self, book: Playbook) -> Decimal:
         """기준 종목(BTC) 일봉 SMA 거리 띠 배수 (T783 · P0) — 선언이 없거나 모르면 1.
@@ -3688,7 +3789,8 @@ class Session:
         if hit_stop and (confirm is not None or touched):
             # ⭐ **반익 뒤 본절은 손절이 아니다** (사용자 정정). 절반을 이미 벌었고
             #    나머지를 본전에 뺀 것이라 라벨이 그 경로를 말해야 한다.
-            outcome = Outcome.HALF_BREAKEVEN if held.half_at is not None else Outcome.STOP_LOSS
+            # ⭐ T1060 — 잠그기(`locks`)는 손절을 안 옮겼다 — 그냥 손절이다.
+            outcome = stop_outcome(held)
             done = held.closed(
                 at=bar.ts,
                 # ⭐ T239 — 갭으로 손절선을 건너뛰었으면 체결가는 **시가**다 (계획가는 낙관).
@@ -4093,7 +4195,14 @@ class Session:
             #    한 번)이라 위 불타기가 먼저 적었으면 안 본다. 판정만 적고 크기는 펀드 문 ·
             #    러너가 정한다.
             if not flipped and book.open_bar_add is not None:
-                self._maybe_open_add(book, bar)
+                upto = bar.ts + interval(self.price_frame or self.step_frame)
+                self._maybe_open_add(book, upto, bar.ts)
+                held = self._open if self._open is not None else held
+            # ⭐ T1060 — 잠그기(시장 `market_lock` → 코인 `coin_locks` 차례) · 이 봉에서 나가지 않는
+            #    매매만(연구는 같은 시각의 청산을 점검보다 먼저 센다). 판정만 적고 주문은 러너가.
+            if not flipped and (book.market_lock is not None or book.coin_locks):
+                upto = bar.ts + interval(self.price_frame or self.step_frame)
+                self._maybe_locks(book, upto)
                 held = self._open if self._open is not None else held
             # 🔴 **추세가 반대로 선언되기 전까지 보유** (T32 후보 D · `hold_while_trend`).
             #    전환 익절(캔들 패턴)은 15m 되돌림에 일찍 끊는다 — 돌파 롱 11건이 상승장에서
@@ -4417,13 +4526,14 @@ class Session:
         )
         return given
 
-    def _maybe_open_add(self, book: Playbook, bar: Candle) -> None:
+    def _maybe_open_add(self, book: Playbook, upto: datetime, asked: datetime) -> None:
         """다른 시장 개장 시각의 점검 봉이 닫혔으면 한 번 더 싣기를 판정해 기록에 적는다 (T1045).
 
         Args:
             book: 이 매매를 낸 매매법(`open_bar_add` 가 있어야 부른다).
-            bar: 이 걸음의 가격 축 봉 — 그 끝까지 닫힌 봉만 본다 · 펀드 문에 묻는 시각은 그 시작
-                (`_maybe_add` 와 같은 자).
+            upto: 이 시각까지 닫힌 점검 봉만 본다(걸음이면 그 가격 축 봉의 끝 · 봉 사이 점검이면
+                점검 시각).
+            asked: 펀드 문에 묻는 시각(가격 축 봉의 시작 · `_maybe_add` 와 같은 자).
 
         Note:
             자격 · 판정은 `OpenBarAdd` 문서대로다. 점검 봉마다 한 번만 본다(`_open_add_seen`) —
@@ -4431,11 +4541,14 @@ class Session:
             🔴 모르면 안 더한다(규칙 #8-1): 달력 없음 · 휴장 표 밖 · 봉 모자람 · 평균 참범위 0.
             추가가는 점검 봉 종가 · 시각은 그 봉의 끝이다 — 러너가 그 뒤 `ADD_STALE` 안에 시장가로
             보내고, 늦으면 버린다. 손절은 원 매매 그대로다(이 함수는 손절을 안 건드린다 · 규칙 #4).
+
+            🔴 걷는 축이 점검 봉보다 굵은 판(4H 판의 1H 점검 봉)은 걷기 마감 걸음만으로는 점검 봉이
+            닫힌 뒤 한두 시간이 지나서야 판정해 러너가 늘 `stale` 로 버렸다(T1060 확인) — 러너의
+            봉 사이 시계가 점검 봉 끝에 `open_add_check` 로 부른다.
         """
         rule, held = book.open_bar_add, self._open
         if rule is None or held is None or held.opened_at is None or held.add_at is not None:
             return
-        upto = bar.ts + interval(self.price_frame or self.step_frame)
         check: datetime | None = None
         calendar = self.event_calendar
         blind = calendar is None
@@ -4506,7 +4619,7 @@ class Session:
         span = interval(rule.timeframe)
         price = verdict.bar.close
         base_exposure = held.filled_leverage if held.filled_leverage is not None else held.leverage
-        given = self._gate_add(bar.ts, base_exposure * rule.frac, held.playbook)
+        given = self._gate_add(asked, base_exposure * rule.frac, held.playbook)
         given = self._fit_merged_add(held, given, price)
         held = replace(
             held,
@@ -4534,6 +4647,371 @@ class Session:
         self.ledger.replace(held)
         self.journal()
 
+    def _lock_rules(self, book: Playbook) -> tuple[MarketLock | CoinLock, ...]:
+        """이 매매법의 잠그기 — 같은 점검 시각에 볼 차례(시장 잠그기 → 코인 잠그기 선언 차례)."""
+        head: tuple[MarketLock | CoinLock, ...] = (
+            () if book.market_lock is None else (book.market_lock,)
+        )
+        return (*head, *(book.coin_locks or ()))
+
+    def _maybe_locks(self, book: Playbook, upto: datetime) -> None:
+        """`upto` 까지 닫힌 점검 시각에 이 숏 보유의 잠그기를 차례로 본다 (T1060).
+
+        Args:
+            book: 이 매매를 낸 매매법(잠그기가 하나라도 있어야 부른다).
+            upto: 이 시각 이하의 점검 경계(잠그기마다 그 간격으로 내린 시각)를 본다.
+
+        Note:
+            같은 점검 시각에는 시장 잠그기(Q3) → 코인 잠그기 선언 차례(연구 엔진 sqz → sqz2 →
+            sqz3 와 같다). 앞 잠그기가 판 뒤의 남은 몫으로 다음 잠그기 몫을 셈한다.
+        """
+        for rule in self._lock_rules(book):
+            self._maybe_lock(book, rule, floor_hours(upto, rule.check_hours))
+
+    def _maybe_lock(self, book: Playbook, rule: MarketLock | CoinLock, at: datetime) -> None:
+        """잠그기 하나의 점검 — 켜지면 남은 수량의 몫 확정을 기록(잠그기 줄)에 적는다 (T1060).
+
+        Args:
+            book: 이 매매를 낸 매매법.
+            rule: 잠그기(`MarketLock` · `CoinFundingLock` · `CoinRsiLock`).
+            at: 점검 시각(UTC `check_hours` 경계 · 그 시각에 닫힌 가격 봉으로 본다).
+
+        Note:
+            자격: 숏 · 체결돼 들고 있음 · 반익 없음 · 이 잠그기가 아직 안 팜. 점검 시각마다 한 번만
+            본다(`_lock_seen` · 매매 · 잠그기 별). 앞 점검 = `at - check_hours` 와 체결 시각 가운데
+            늦은 쪽(체결 시각 = 기록 시각 + 가격 축 한 칸). 체결 시각 이하의 점검은 이 매매 몫이
+            아니다(연구는 같은 시각이면 점검을 진입보다 먼저 센다).
+
+            기록: 잠그기 줄 하나(`LockPart` · 점검 시각 · 그 시각 종가 · 선언 몫 · 처음 크기 대비 몫
+            = 선언 몫 x 남은 몫) — 손절 · 목표 · 시간 청산은 원 매매 그대로다(규칙 #4). 주문 ·
+            계약 수는 러너가 정한다(남은 계약의 몫 · 모자라면 거둔다).
+
+            🔴 모르면 안 판다 — 점검 봉 · 순위 · 기준 봉 · 코인 펀딩 · RSI 봉이 없으면
+            `lock:<이름>:unknown:*` 로 센다. `lock_retry`(실계좌)면 끝난 것으로 적지 않고
+            `lock_waiting` 에 남긴다(러너가 다시 건다).
+        """
+        held = self._open
+        if held is None or held.opened_at is None or held.half_at is not None:
+            return
+        if held.direction is not Direction.SHORT or held.lock_of(rule.name) is not None:
+            return
+        key = (held.trade_id, rule.name)
+        seen = self._lock_seen.get(key)
+        if seen is not None and at <= seen:
+            return
+        filled = held.opened_at + interval(self.price_frame or self.step_frame)
+        if at <= filled:
+            return  # 체결 시각 이하 — 이 매매가 생기기 전(또는 같은 시각)의 점검이다
+        close = self._closed_price_at(at)
+        if close is None:
+            self._lock_unknown(held, rule.name, at, "bars")
+            return
+        prev = max(at - timedelta(hours=rule.check_hours), filled)
+        verdict = self._lock_verdict(rule, held, close, at, prev)
+        if verdict.fire is None:
+            self._lock_unknown(held, rule.name, at, verdict.why.removeprefix("unknown:"))
+            return
+        self._lock_seen[key] = at
+        name = rule.name
+        if not verdict.fire:
+            if verdict.why != "loss":
+                self._count(f"lock:{name}:checked")  # 대상 점검(이익 중) — 발동률의 분모
+            return
+        self._count(f"lock:{name}:checked")
+        remaining = Decimal(1) - held.locked_frac
+        part = LockPart(rule=name, at=at, price=close, share=rule.frac, frac=rule.frac * remaining)
+        held = replace(held, locks=(*held.locks, part))
+        self._count(f"lock:{name}:{book.playbook_id}")
+        risk = abs(held.entry - (held.initial_stop or held.planned_stop))
+        _logger.info(
+            "session_market_lock",
+            payload={
+                "trade_id": held.trade_id,
+                "rule": name,
+                "at": at.isoformat(),
+                "price": str(close),
+                "gain": str(verdict.gain),
+                "frac": str(part.frac),
+                # 관측 규약(§1-0s) — 새 규칙이 만든 값의 분포를 낼 수 있게 확정 때 R 을 싣는다.
+                "r": None if risk <= 0 else str((held.entry - close) / risk),
+                "note": "잠그기가 켜졌다 — 남은 처음 계약의 몫을 그 종가에 확정(T1060)",
+            },
+        )
+        self._open = held
+        self.ledger.replace(held)
+        self.journal()
+
+    def _lock_verdict(
+        self,
+        rule: MarketLock | CoinLock,
+        held: TradeRecord,
+        close: Decimal,
+        at: datetime,
+        prev: datetime,
+    ) -> LockVerdict:
+        """잠그기 꼴마다 판정 — 입력은 주입된 시장 값 · 코인 펀딩 · 판의 봉."""
+        if isinstance(rule, MarketLock):
+            return lock_verdict(
+                rule,
+                entry=held.entry,
+                close=close,
+                ranks=self.market_lock_ranks.get(rule.funding.table_market, ()),
+                closes=self.market_lock_ref or {},
+                at=at,
+                prev=prev,
+            )
+        if isinstance(rule, CoinFundingLock):
+            hours = timedelta(hours=rule.ret_hours)
+            closes = {
+                t: price
+                for t in (at, at - hours, prev, prev - hours)
+                if (price := self._closed_price_at(t)) is not None
+            }
+            funding = self.coin_funding
+            return state_verdict(
+                entry=held.entry,
+                close=close,
+                now=lambda: coin_funding_state(rule, closes, funding, at),
+                before=lambda: coin_funding_state(rule, closes, funding, prev),
+                first_on=rule.first_on,
+            )
+        rows = self._frame_rows(rule.frame)
+        return state_verdict(
+            entry=held.entry,
+            close=close,
+            now=lambda: coin_rsi_state(rule, rows, at),
+            before=lambda: coin_rsi_state(rule, rows, prev),
+            first_on=rule.first_on,
+        )
+
+    def _frame_rows(self, frame: Timeframe) -> Sequence[Candle]:
+        """그 축의 닫힌 봉 — 봉 사이 점검이면 받아 둔 봉 · 걸음이면 판정 창 · 없으면 빈 열."""
+        if frame not in self.feed.timeframes:
+            return ()
+        return self.feed.observed(frame) if self.tick_observed else self.feed.judged(frame)
+
+    def _lock_unknown(self, held: TradeRecord, rule: str, at: datetime, why: str) -> None:
+        """잠그기 점검을 입력을 몰라 못 본 것을 센다 — 한 점검에 한 번 (T1060).
+
+        Args:
+            held: 보유 기록.
+            rule: 잠그기 이름.
+            at: 점검 시각.
+            why: 모르는 까닭(`bars` · `funding` · `ref` · `rsi`).
+        """
+        if (held.trade_id, rule, at) not in self._lock_noted:
+            self._lock_noted.add((held.trade_id, rule, at))
+            self._count(f"lock:{rule}:unknown:{why}")
+            _logger.warning(
+                "session_market_lock_unknown",
+                payload={
+                    "trade_id": held.trade_id,
+                    "rule": rule,
+                    "at": at.isoformat(),
+                    "why": why,
+                    "retry": self.lock_retry,
+                    "note": "점검 입력을 모른다 — 확정하지 않는다(실계좌는 잠깐 뒤 다시 본다)",
+                },
+            )
+        if self.lock_retry:
+            if self.lock_waiting is None or at < self.lock_waiting:
+                self.lock_waiting = at
+            return
+        self._lock_seen[(held.trade_id, rule)] = at
+
+    def lock_check(self, at: datetime) -> None:
+        """봉 사이 점검 — 지금 든 모든 몫에 잠그기를 본다 (T1060 · 러너가 부른다).
+
+        Args:
+            at: 점검 시각(UTC 경계 · 러너가 그 시각에 닫힌 가격 봉을 받아 둔 뒤 부른다).
+
+        Note:
+            걷는 축(4H)이 점검 간격(1H)보다 굵은 판은 걷기 마감 걸음만으로는 점검 시각을 못 본다 —
+            러너의 봉 사이 시계가 정시마다 이 함수를 부르고, 걷기 마감 시각은 `_settle` 이 본다
+            (같은 점검을 두 번 봐도 `_lock_seen` 이 한 번으로 막는다). 다시 보기(`lock_waiting`)도
+            이 길이다 — 기다리던 표시를 지우고 다시 본다(또 모르면 다시 선다). 청산 · 진입은 안
+            본다.
+        """
+        self._sync_open()
+        if self.lock_waiting == at:
+            self.lock_waiting = None
+        self.tick_observed = True
+        try:
+            for leg in list(self._held):
+                with self._on_leg(leg):
+                    held = self._open
+                    if held is None:
+                        continue
+                    book = self._book_of(held)
+                    if book.market_lock is not None or book.coin_locks:
+                        self._maybe_locks(book, at)
+        finally:
+            self.tick_observed = False
+
+    def coin_funding_wanted(self, at: datetime) -> bool:
+        """코인 펀딩을 받아야 하나 — 코인 펀딩 잠그기의 가격 쪽이 켜질 수 있는 보유가 있을 때만.
+
+        Args:
+            at: 점검 시각(정시).
+
+        Returns:
+            아직 안 판 코인 펀딩 잠그기가 있는 숏 몫 가운데 그 시각 이익 중이고 코인 앞 수익이
+            문턱 이상인 것이 있으면 참 — 러너는 이때만 원천에 묻는다(호출량 · 가격 쪽이 꺼져 있으면
+            펀딩과 상관없이 꺼짐이다). 봉 사이 점검에서도 부르므로 받아 둔 봉(`observed`)으로 본다.
+        """
+        before = self.tick_observed
+        self.tick_observed = True
+        try:
+            return self._coin_funding_wanted(at)
+        finally:
+            self.tick_observed = before
+
+    def _coin_funding_wanted(self, at: datetime) -> bool:
+        """`coin_funding_wanted` 의 본체."""
+        close = self._closed_price_at(floor_hours(at, 1))
+        if close is None:
+            return False
+        for held in self._held.values():
+            if held.direction is not Direction.SHORT or held.half_at is not None:
+                continue
+            if not close < held.entry:
+                continue
+            for rule in self._book_of(held).coin_locks or ():
+                if not isinstance(rule, CoinFundingLock) or held.lock_of(rule.name) is not None:
+                    continue
+                edge = floor_hours(at, rule.check_hours)
+                then = self._closed_price_at(edge - timedelta(hours=rule.ret_hours))
+                now = self._closed_price_at(edge)
+                if (
+                    now is not None
+                    and then is not None
+                    and then > 0
+                    and now / then - 1 >= rule.ret_min
+                ):
+                    return True
+        return False
+
+    def open_add_check(self, at: datetime) -> None:
+        """봉 사이 점검 — 지금 든 모든 몫에 개장 점검 봉 더 싣기를 본다 (T1045 D · 러너가 부른다).
+
+        Args:
+            at: 점검 봉이 닫힌 시각(UTC · 러너가 그 시각까지의 5m 봉을 받아 둔 뒤 부른다).
+
+        Note:
+            🔴 걷는 축(4H)이 점검 봉(1H)보다 굵은 판은 걷기 마감 걸음이 점검 봉이 닫히고 한두
+            시간 뒤에야 판정해, 러너가 그 판정을 늘 `ADD_STALE`(30 분)로 버렸다 — 연구는 점검 봉
+            종가에 더 판다. 러너의 봉 사이 시계가 점검 봉 끝에 이 함수를 불러 그 자리에서 판정한다.
+            같은 점검 봉을 걷기 마감이 다시 봐도 `_open_add_seen` 이 한 번으로 막는다. 자격 ·
+            판정은 걸음과 같은 함수(`_maybe_open_add`)다 — 청산 · 진입은 보지 않는다.
+        """
+        self._sync_open()
+        asked = at - interval(self.price_frame or self.step_frame)
+        self.tick_observed = True
+        try:
+            for leg in list(self._held):
+                with self._on_leg(leg):
+                    held = self._open
+                    if held is None:
+                        continue
+                    book = self._book_of(held)
+                    if book.open_bar_add is not None:
+                        self._maybe_open_add(book, at, asked)
+        finally:
+            self.tick_observed = False
+
+    def open_add_due(self, at: datetime) -> bool:
+        """`at` 에 점검 봉이 닫히는 더 싣기 대상 보유가 있나 — 러너가 봉 사이 시계를 깨울지 정한다.
+
+        Args:
+            at: 깨울지 볼 시각(UTC 정시).
+
+        Returns:
+            선언한 다리의 몫이 아직 더 싣기 전으로 들려 있고, 그 시장의 점검 봉이 `at` 에 닫히면
+            참. 달력을 모르면(없음 · 휴장 표 밖) 참 — 세션이 "모름" 으로 센다(규칙 #8).
+        """
+        for held in self._held.values():
+            if held.add_at is not None or held.opened_at is None:
+                continue
+            rule = self._book_of(held).open_bar_add
+            if rule is None:
+                continue
+            calendar = self.event_calendar
+            if calendar is None:
+                return True
+            try:
+                check = latest_open_bar(calendar, rule.market, rule.timeframe, at)
+            except SessionConfigError:
+                return True
+            if check is not None and check + interval(rule.timeframe) == at:
+                return True
+        return False
+
+    def lock_give_up(self, at: datetime) -> None:
+        """입력을 끝내 몰라 못 본 점검을 끝낸다 — 러너가 다시 보기 시간을 넘겼을 때 (T1060).
+
+        Args:
+            at: 그 점검 시각.
+
+        Note:
+            아직 그 점검을 판정하지 않은 몫 · 잠그기는 `at` 까지 본 것으로 적는다(다음 점검의 처음
+            켜짐은 값으로 다시 셈하므로 앞 점검이 켜졌으면 다음 점검은 처음 켜짐이 아니다 — 그
+            사건은 놓친다).
+        """
+        for held in self._held.values():
+            for rule in self._lock_rules(self._book_of(held)):
+                key = (held.trade_id, rule.name)
+                seen = self._lock_seen.get(key)
+                if seen is None or seen < at:
+                    self._lock_seen[key] = at
+        if self.lock_waiting is not None and self.lock_waiting <= at:
+            self.lock_waiting = None
+
+    def lock_due(self) -> bool:
+        """잠그기를 볼 보유가 있나 — 러너가 봉 사이 점검 시계를 깨울지 · 시장 값을 받을지 정한다.
+
+        Returns:
+            선언한 다리의 숏 몫(반익 없음)에 아직 안 판 잠그기가 하나라도 있으면 참.
+        """
+        for held in self._held.values():
+            if held.direction is not Direction.SHORT or held.half_at is not None:
+                continue
+            for rule in self._lock_rules(self._book_of(held)):
+                if held.lock_of(rule.name) is None:
+                    return True
+        return False
+
+    def _closed_price_at(self, at: datetime) -> Decimal | None:
+        """가격 축에서 `at` 에 **닫힌** 봉의 종가 — 없으면 None(낡은 봉으로 보지 않는다).
+
+        Args:
+            at: 봉이 닫힌 시각.
+
+        Returns:
+            그 봉의 종가. 가격 축(없으면 걸음 축)에 그 시각에 끝난 봉이 없으면, 급전에 있는 더 잔
+            축(5m · 15m · 1H) 가운데 그 시각에 끝난 봉의 종가(같은 시각의 종가는 축과 상관없이 같다
+            · 4H 로 걷는 재현 판의 봉 사이 점검). 그래도 없으면 None.
+        """
+        frame = self.price_frame or self.step_frame
+        if self.tick_observed or self.price_frame is not None:
+            rows = self.feed.observed(frame)
+        else:
+            rows = self.feed.judged(frame)
+            if not len(rows):
+                rows = self.feed.observed(frame)
+        span = interval(frame)
+        k = bisect_right(rows, at - span, key=_bar_start) - 1
+        if k >= 0 and rows[k].ts + span == at:
+            return rows[k].close
+        for finer in (Timeframe.M5, Timeframe.M15, Timeframe.H1):
+            if finer is frame or interval(finer) >= span or finer not in self.feed.timeframes:
+                continue
+            rows = self.feed.observed(finer) if self.tick_observed else self.feed.judged(finer)
+            step = interval(finer)
+            k = bisect_right(rows, at - step, key=_bar_start) - 1
+            if k >= 0 and rows[k].ts + step == at:
+                return rows[k].close
+        return None
+
     def _open_add_rows(self, frame: Timeframe) -> tuple[Sequence[Candle] | None, Timeframe | None]:
         """점검 봉을 만들 봉 열과 그 축 — 5m 이 있으면 접고(실계좌), 없으면 그 축 그대로(재현).
 
@@ -4547,10 +5025,16 @@ class Session:
             실계좌 판은 5m 걸음 축을 늘 들고 있다(`decision_frames`) — 같은 거래소의 5m 를 접으면
             그 축 봉과 값이 같고, 판마다 1H 축을 더 시드 · 구독하지 않아도 된다(서버 메모리). 재현은
             5m 가 없고 1H 를 든다.
+
+            봉 사이 점검(`tick_observed` · `open_add_check`)은 커서(걷는 축)가 점검 봉보다 앞에
+            묶여 있어 판정 창에 그 봉이 없다 — 받아 둔 봉(`observed`)을 본다. 판정 식은 점검 봉과
+            그 앞 봉의 칸만 접으므로 뒤 봉은 안 읽는다(점검 봉은 `upto` 까지 닫힌 것만 고른다).
         """
         frames = self.feed.timeframes
         for source in (Timeframe.M5, frame):
             if source in frames:
+                if self.tick_observed:
+                    return self.feed.observed(source), source
                 return self.feed.judged(source), source
         return None, None
 
@@ -6204,6 +6688,22 @@ class Session:
             if bar.close <= 0 or reach / bar.close < cost.round_trip_pct * Decimal(2):
                 # 반익이 비용을 못 갚는다 — 1차를 버리고 전량 목표까지 간다.
                 first = target
+        # ⭐ T1162 ⑬ ⑭ — 선언 `take_profit_r`: 처음 손절 거리의 R 배 자리에 전량 목표(값은 결정 층).
+        #    셋업의 목표(삼각 숏 진입가 x 0.05 · 급락 되돌림 1000R 같은 형식 목표)를 대신한다 ·
+        #    반익이 목표와 같았으면(전량 다리) 같이 옮긴다. 닿을 수 없는 값이면 셋업 목표 그대로.
+        r_tp = chosen.playbook.take_profit_r
+        if r_tp is not None:
+            fixed = r_multiple_target(
+                long=not going_short,
+                entry=bar.close,
+                plan_entry=setup.avg_entry,
+                plan_stop=setup.stop_loss,
+                r_mult=r_tp,
+            )
+            if fixed is not None:
+                if first == target:
+                    first = fixed
+                target = fixed
         # ⭐ **방향은 계획 기하가 말한다.** 손절이 진입 위면 숏이다.
         direction = Direction.SHORT if setup.stop_loss > setup.avg_entry else Direction.LONG
 
@@ -6450,6 +6950,8 @@ class Session:
             self._count("gate:bar_tilt")
             held("gate:bar_tilt", exposure)
             return None
+        # ⭐ T1162 ⑪ — 숏 앵커드 VWAP 아래 띠 깬 정도(연구 `tsmul=t1147/rl.json:deep:1.5` · 0 없음).
+        bar_tilt *= self._room_tilt_mult(chosen.playbook, sig, setup)
         # ⭐ T1004 — 신호 봉 건너뜀(선언이 있을 때만 · 없으면 아무 일도 없다).
         if self._weak_bar(chosen.playbook, sig):
             self._count("gate:weak_bar")
