@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
     from updown.common.config import Settings
+    from updown.orchestration.rebalancer.breadth_job import RankedJobConfig
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -459,6 +460,27 @@ RANKED_SOURCES = frozenset({"BINANCE"})
 """순위 폭 작업이 받을 줄 아는 원천 — 선언의 `source` 가 이 밖이면 등록하지 않고 오류를 남긴다."""
 
 
+def ranked_job_config() -> "RankedJobConfig":
+    """순위 폭 작업 설정 — **러너가 넣는 날들을 작업이 다 메우게** 맞춘다 (T1175).
+
+    Returns:
+        `RankedJobConfig`(앞날 메우기 `days_back` = 러너의 `RANKED_DAYS_BACK`).
+
+    Note:
+        러너는 순위 폭 줄을 사흘 치 넣고(`ref_inputs.ranked_days` · 어제 줄과 그 앞 이틀), 그
+        가운데 마지막 날이 아닌 줄이 비면 "작업이 멈췄다" 로 경고한다
+        (`live_ranked_breadth_missing`). 작업이 이틀 치만 메우면(옛 기본 `days_back` 1) 작업이 처음
+        돈 날 · 하루 넘게 쉰 다음 날에는 가장 앞 줄이 끝내 안 생겨, 작업은 "다 있다" 고 하는데
+        러너는 판이 뜰 때마다 경고를 냈다(2026-12-04 실계좌 50 건). 그 줄은 그날 어떤 판정 봉도
+        읽지 않아 진입이 막히지는 않았지만, 경고가 진짜 멈춤과 구별되지 않는다. 받는 요청 수는
+        같다 — 구간이 하루 길어질 뿐이고, 빈 줄이 있을 때만 받는다.
+    """
+    from updown.orchestration.rebalancer.breadth_job import RankedJobConfig
+    from updown.orchestration.walkforward.ref_inputs import RANKED_DAYS_BACK
+
+    return RankedJobConfig(days_back=RANKED_DAYS_BACK)
+
+
 def register_ranked_breadth_job(
     scheduler: AsyncIOScheduler,
     factory: "async_sessionmaker[AsyncSession]",
@@ -486,7 +508,6 @@ def register_ranked_breadth_job(
     from updown.marketdata.provider import universe_source
     from updown.orchestration.rebalancer.breadth_job import (
         MarketCloseStore,
-        RankedJobConfig,
         ranked_rules_of,
         run_ranked_day,
     )
@@ -504,7 +525,7 @@ def register_ranked_breadth_job(
         )
         return
     store = MarketCloseStore(factory)
-    cfg = RankedJobConfig()
+    cfg = ranked_job_config()
 
     async def job() -> None:
         source = universe_source()

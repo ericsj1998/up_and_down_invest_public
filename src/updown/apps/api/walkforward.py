@@ -27,7 +27,7 @@ import secrets
 import time
 from bisect import bisect_right
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -89,7 +89,7 @@ from updown.common.logging.setup import get_logger
 from updown.common.security.caps import Cap
 from updown.common.wire import candle_json
 from updown.decision.risk.manual import confirm
-from updown.decision.risk.policy import RiskConfigError, require_stop_cap
+from updown.decision.risk.policy import RiskConfigError, funding_shortfall, require_stop_cap
 from updown.decision.risk.policy import load_settings as load_risk_settings
 from updown.execution.gateway import (
     OrderGatewayError,
@@ -967,11 +967,15 @@ async def _live_start(
     request: Request | None = None,
     inherit: Sequence[TradeRecord] = (),
     keep_managing: bool = False,
+    fund_room: FundRoom | None = None,
 ) -> dict[str, Any]:
     """**라이브 페이퍼 세션**을 띄운다 — Gate testnet 페이크머니 (T13).
 
     Args:
         payload: `{playbook, symbol, market, cash, leverage, skim}`.
+        fund_room: 펀드가 **새 멤버 판**을 띄우며 넘기는 펀드 쪽 사실(T1175). 있으면 판 예산 문을
+            펀드 단위(`_fund_room`)로 잰다 — 멤버 판들의 저장 예산은 띄운 날의 몫이라 판 단위
+            합으로 재면 손실 · 종목 교체 뒤 새 멤버가 막힌다. None 이면 판 단위(`_budget_room`).
         inherit: 매매법 전환(T333)에서 앞 세션의 **열린 원장 기록** — 거래소에서 되읽지 않고
             이 기록을 그대로 잇는다(매매 id · 진입 시각 · 계약 · 몫 · 불타기 상태 보존). 러너는
             이 기록을 "이미 열려 있던 것"(`_revived_open`)으로 보고 진입을 다시 보내지 않는다.
@@ -1320,8 +1324,9 @@ async def _live_start(
     #    읽느냐가 곧 그 값의 뜻이다. 그래서 여기서도 **주문 어댑터**에게 묻는다.
     # 🔴 **판들의 예산 합이 계좌를 넘지 않게** (T21 ⑨). 되살릴 때는 안 본다 —
     #    이미 존재하던 판이고 그 예산은 이미 합에 들어 있다.
+    #    펀드가 새 멤버를 띄울 때(`fund_room`)는 펀드 단위로 잰다 (T1175 · `_fund_room`).
     if not reviving:
-        await _budget_room(orders, margin, symbol, market)
+        await _start_room(orders, margin, symbol, market, fund_room)
 
     watching = False
     if hasattr(orders, "contract_spec"):
@@ -4627,7 +4632,9 @@ async def _refill_cap(wallet: Decimal | None = None) -> Decimal | None:
     return resolve_cap(cap_text(await _settings.get(REFILL_CAP_KEY)), wallet)
 
 
-async def budget_facts(paper: object, market: Market) -> tuple[Decimal, Decimal] | None:
+async def budget_facts(
+    paper: object, market: Market, *, without: Collection[str] = ()
+) -> tuple[Decimal, Decimal] | None:
     """(계좌 총액, 같은 거래소의 열린 실계좌 판들이 잡은 예산 합) — 판 예산 문의 두 값.
 
     판을 띄울 때의 문(`_budget_room`)과 펀드 생성 "전액" 단추(`GET /rebalancer/room` ·
@@ -4637,6 +4644,8 @@ async def budget_facts(paper: object, market: Market) -> tuple[Decimal, Decimal]
     Args:
         paper: 주문 어댑터.
         market: 거래소 — 합산은 같은 거래소 판들만.
+        without: 합에서 뺄 종목들 — 펀드 멤버 문(`_fund_room`)이 그 펀드의 멤버 판을 뺀다
+            (멤버 판의 저장 예산은 띄운 날의 몫이라 지금 자본과 다르다 · T1175).
 
     Returns:
         `(total, taken)`. 저장소가 없거나 · 증거금 계좌가 아니거나(주식 페이퍼) · 총액을 못 읽으면
@@ -4655,10 +4664,86 @@ async def budget_facts(paper: object, market: Market) -> tuple[Decimal, Decimal]
         for row in await _store.open_runs(live=True):
             if str(row.get("market", "")) != market.value:
                 continue  # 다른 거래소 계좌의 판 — 이 계좌의 방을 안 먹는다
+            if str(row.get("symbol", "")) in without:
+                continue
             found = row.get("margin")
             if found:
                 taken += Decimal(str(found))
     return total, taken
+
+
+@dataclass(frozen=True, slots=True)
+class FundRoom:
+    """펀드가 멤버 판을 띄울 때 판 예산 문에 넘기는 **펀드 쪽 사실** (T1175).
+
+    Attributes:
+        capital: 펀드 총자본(지금 · 틱이 계좌에 맞춘 값). 멤버 몫의 합은 이 값을 넘지 않는다.
+        symbols: 이 펀드의 멤버 종목(지금 띄우는 종목 포함) — 그 판들의 저장 예산은 합에서 뺀다.
+    """
+
+    capital: Decimal
+    symbols: frozenset[str]
+
+
+async def _fund_room(paper: object, room: FundRoom, symbol: str, market: Market) -> None:
+    """펀드 멤버 판의 예산 문 — **펀드 총자본 + 펀드 밖 판 예산**이 계좌 안에 드나 (T1175).
+
+    Args:
+        paper: 주문 어댑터.
+        room: 펀드 쪽 사실.
+        symbol: 종목 (문구용).
+        market: 이 판의 거래소.
+
+    Raises:
+        HTTPException: 합이 계좌 총액을 허용치 너머로 넘으면 400.
+
+    Note:
+        🔴 멤버 판의 저장 예산(`margin`)은 **그 판을 띄운 날의 몫**이고 갱신되지 않는다. 판마다 띄운
+        날이 다르면(분기 중 종목 교체 · 멤버 추가) 그 합은 지금 자본과 무관한 조각보가 된다 —
+        2026-12-04 실계좌: 멤버 57 판의 저장 예산 합 933.58 · 계좌 941.99 · 새 멤버 몫 15.96 →
+        판 단위 문(`_budget_room`)이 "넘는다" 로 다시 띄우기를 한 시간 막았다(그 종목은 그동안 판이
+        없었다). 러너의 같은 검사(`check_funding`)는 2026-09-26 에 같은 까닭으로 펀드 판을 뺐다.
+        펀드가 계좌에서 실제로 가진 돈은 총자본이고 멤버 몫의 합은 그 안이므로, 멤버를 띄울 때는
+        멤버 판들의 낡은 저장 예산 대신 **펀드 총자본 하나**를 합에 넣어 잰다.
+
+        허용치는 러너 검사와 같은 `funding_shortfall_tolerance_pct` 다(판정은 decision 층) —
+        총자본은 틱이 계좌에 맞춘 값이라 그 사이의 수수료 · 미실현 손익만큼 계좌와 어긋난다.
+        ⛔ 못 읽으면 막지 않는다(`_budget_room` 과 같다).
+    """
+    facts = await budget_facts(paper, market, without=room.symbols)
+    if facts is None:
+        return
+    total, others = facts
+    short = funding_shortfall(load_risk_settings(), budgets=others + room.capital, account=total)
+    if short is not None:
+        raise HTTPException(
+            400,
+            f"{symbol} 을 띄우려는 펀드의 총자본 {room.capital} 과 펀드 밖 {market.value} 판들의 "
+            f"예산 {others} 의 합이 그 계좌 총액 {total} 을 {short:.2f} 넘는다. 계좌 하나를 그 "
+            "거래소 판들이 나눠 쓰므로, 넘기면 나중에 뜬 판이 증거금을 못 받아 "
+            "조용히 주문 0건이 된다",
+        )
+
+
+async def _start_room(
+    paper: object, wanted: Decimal, symbol: str, market: Market, fund_room: FundRoom | None
+) -> None:
+    """판을 **새로** 띄울 때의 예산 문 — 펀드 멤버면 펀드 단위로, 아니면 판 단위로 잰다 (T1175).
+
+    Args:
+        paper: 주문 어댑터.
+        wanted: 이 판이 쓰겠다는 증거금 예산.
+        symbol: 종목 (문구용).
+        market: 이 판의 거래소.
+        fund_room: 펀드가 멤버를 띄우며 넘긴 사실. None 이면 판 단위 문(`_budget_room`).
+
+    Raises:
+        HTTPException: 문이 막으면 400.
+    """
+    if fund_room is None:
+        await _budget_room(paper, wanted, symbol, market)
+        return
+    await _fund_room(paper, fund_room, symbol, market)
 
 
 def room_exceeded(total: Decimal, taken: Decimal, wanted: Decimal) -> bool:

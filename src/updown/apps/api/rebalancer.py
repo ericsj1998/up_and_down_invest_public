@@ -48,6 +48,7 @@ from updown.apps.api.walkforward import (
     ON_TRADE_CLOSED,
     REPLACING,
     SESSIONS,
+    FundRoom,
     PlannedStart,
     StartBlock,
     _check_admin_pw,
@@ -1657,6 +1658,7 @@ async def _spawn_session(
     capital: Decimal | None = None,
     booked: Decimal | None = None,
     keep_managing: bool = False,
+    fund_room: FundRoom | None = None,
 ) -> tuple[str, SessionBridge]:
     """종목 하나에 펀드 멤버 세션을 띄운다 — 생성·바스켓 추가·전략 전환이 공유한다.
 
@@ -1682,6 +1684,9 @@ async def _spawn_session(
             사이징 예산은 아래에서 `share` 로 되돌린다.
         keep_managing: 포지션을 관리 밖에 두지 않으려고 띄우는가 — 전환 되돌리기만 넘긴다(T563).
             열린 기록을 물려받으면 유동성 · 1계약 문을 경고로 낮춘다(`_live_start`).
+        fund_room: 돌고 있는 펀드에 **새 멤버 판**을 붙일 때 넘기는 펀드 쪽 사실(T1175 · 분기 종목
+            교체). 있으면 판 예산 문을 펀드 단위로 잰다 — 다른 멤버 판들의 저장 예산은 띄운 날의
+            몫이라, 판 단위 합으로 재면 손실 · 교체 뒤 새 멤버가 "계좌를 넘는다" 로 막힌다.
 
     Note:
         🔴 예산 파라미터는 `margin` 이다 (없으면 계좌 전액). 그리고 펀드 멤버는 **자기 몫**만
@@ -1695,8 +1700,10 @@ async def _spawn_session(
     #    띄운 뒤에야 붙는데(`_attach_gate`), 러너는 `_live_start` 안에서 바로 돌기 시작한다 —
     #    18종을 띄우는 동안 먼저 뜬 판이 문 없이 걷는 창이 생성 때도 똑같이 있다.
     payload["fund_member"] = "fund"
+    # 펀드 쪽 사실은 넘길 때만 싣는다 — 안 넘기는 길(생성 · 전환)은 부르는 꼴이 그대로다.
+    room: dict[str, Any] = {} if fund_room is None else {"fund_room": fund_room}
     result = await _live_start(
-        payload, reviving=bool(adopt_from), inherit=inherit, keep_managing=keep_managing
+        payload, reviving=bool(adopt_from), inherit=inherit, keep_managing=keep_managing, **room
     )
     handle = str(result["session_id"])
     session = SESSIONS[handle].session
@@ -5539,6 +5546,40 @@ async def _delisting_now(now: datetime, cfg: RotationConfig) -> frozenset[str]:
 _NO_SNAPSHOT_WARNED: set[tuple[str, date]] = set()
 """목록 없음 경고를 낸 (펀드, 분기) — 5 분 점검마다 같은 경고를 내지 않는다."""
 
+ROTATION_STUCK_AFTER = 3
+"""교체가 같은 종목을 이만큼 **연달아** 못 띄우면 오류로 한 번 올린다(T1175 · 규칙 #8).
+
+점검 간격이 5 분이라 세 번 = 15 분 = 가장 짧은 판정 봉 하나다 — 그 종목은 그동안 판이 없어 진입도
+관리도 없다. 2026-12-04 에 한 종목이 두 시간 넘게(18 번) 못 떴는데 경고만 쌓였다. 관측 문턱이고
+매매 값이 아니다.
+"""
+
+_ROTATION_FAILS: dict[tuple[str, str], int] = {}
+"""`(펀드, 종목)` → 교체가 연달아 못 띄운 횟수 — 뜨면 지운다."""
+
+
+def _note_spawn_failure(fund_id: str, symbol: str, error: str) -> None:
+    """교체의 띄우기 실패를 세고, 문턱에 닿는 순간 오류로 한 번 올린다 (T1175).
+
+    Args:
+        fund_id: 펀드.
+        symbol: 못 띄운 종목.
+        error: 실패 문구.
+    """
+    seen = _ROTATION_FAILS.get((fund_id, symbol), 0) + 1
+    _ROTATION_FAILS[(fund_id, symbol)] = seen
+    if seen == ROTATION_STUCK_AFTER:
+        _events.error(
+            "fund_rotation_member_stuck",
+            payload={
+                "fund_id": fund_id,
+                "symbol": symbol,
+                "fails": seen,
+                "error": error[:200],
+                "note": "교체가 이 종목을 연달아 못 띄웠다 — 그동안 판이 없다(진입 · 관리 없음)",
+            },
+        )
+
 
 async def _apply_delistings(fund: Fund, now: datetime, cfg: RotationConfig) -> None:
     """폐지 공지 종목의 신규 진입을 막고 보유를 닫는다(D6 · 리스크 감소 · 쉬는 분에도).
@@ -5695,6 +5736,11 @@ async def _universe_step(fund: Fund, now: datetime, cfg: RotationConfig) -> dict
         if fresh:
             report = await _tick(fund)
             engine = fund.coordinator.engine
+            # 🔴 T1175 — 새 멤버의 판 예산 문은 **펀드 단위**로 잰다. 다른 멤버 판들의 저장 예산은
+            #    띄운 날의 몫(그날 자본 ÷ 그때 종목 수)이라 합이 지금 자본과 어긋난다 — 판 단위로
+            #    재면 손실 · 교체 뒤 새 멤버가 막히고, 이미 내린 종목은 판 없이 남는다(2026-12-04).
+            #    총자본은 바로 위 틱이 계좌에 맞춘 값이다.
+            room = FundRoom(capital=engine.balance, symbols=frozenset(engine.basket.symbols))
             for a in fresh:
                 await asyncio.sleep(cfg.stagger_s)
                 share = report.budgets.get(a.symbol, Decimal(0))
@@ -5711,6 +5757,7 @@ async def _universe_step(fund: Fund, now: datetime, cfg: RotationConfig) -> dict
                         market=fund.market,
                         capital=capital,
                         booked=min(share, capital),
+                        fund_room=room,
                     )
                 except Exception as exc:  # 한 종목 실패가 교체를 멈추지 않는다 — 다음 점검이 다시
                     _events.warning(
@@ -5721,7 +5768,9 @@ async def _universe_step(fund: Fund, now: datetime, cfg: RotationConfig) -> dict
                             "error": str(exc)[:200],
                         },
                     )
+                    _note_spawn_failure(fund.fund_id, a.symbol, str(exc))
                     continue
+                _ROTATION_FAILS.pop((fund.fund_id, a.symbol), None)
                 port.session.entry_legs = frozenset(a.entry_legs)
                 fund.entry_legs[a.symbol] = a.entry_legs
                 fund.handles[a.symbol] = handle
