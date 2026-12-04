@@ -39,6 +39,7 @@ from contextvars import ContextVar
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -1815,6 +1816,41 @@ def _closed_count(runner: object) -> int:
     return sum(
         1 for r in ledger.records if r.opened_at is not None and r.outcome not in _NOT_REALISED
     )
+
+
+class _Laps:
+    """걸음 구간별 걸린 시간 — 줄 차례를 쥔 걸음이 **어디서** 시간을 썼나 (T1170).
+
+    Note:
+        🔴 2026-12-04 실서버: 앞 판이 차례를 받고 넘기기까지 8 초(`wait_s`)를 넘겨 뒤 판들이 늘
+        시한을 다 기다렸는데, 걸음의 어느 대목(봉 받기 · 값 주입 · 판정 · 주문)이 긴지 기록이
+        없었다. 재기만 한다 — 걸음의 순서 · 값은 건드리지 않는다.
+    """
+
+    def __init__(self) -> None:
+        self._marks: list[tuple[str, float]] = [("", time.perf_counter())]
+
+    def mark(self, name: str) -> None:
+        """구간 하나가 끝났다.
+
+        Args:
+            name: 방금 끝난 구간 이름.
+        """
+        self._marks.append((name, time.perf_counter()))
+
+    def payload(self) -> dict[str, object]:
+        """기록에 실을 꼴.
+
+        Returns:
+            `held_ms`(처음 ~ 마지막 구간 끝) · `stages`(구간별 ms — 1 ms 못 되는 구간은 뺀다).
+        """
+        stages: dict[str, int] = {}
+        for (_prev, before), (name, after) in pairwise(self._marks):
+            took = round((after - before) * MS_PER_S)
+            if took >= 1:
+                stages[name] = stages.get(name, 0) + took
+        held = round((self._marks[-1][1] - self._marks[0][1]) * MS_PER_S)
+        return {"held_ms": held, "stages": stages}
 
 
 def _plain(value: object) -> object:
@@ -5120,9 +5156,12 @@ class LiveRunner:
                 # T852 D7 — 겹쳐 건너뛰었으면 잠깐 뒤 다시 건다. 돈 것만 "돌았다" 로 센다(예전엔
                 # 건너뛰어도 세고 기록해, 눈금이 거짓말했다). 조기 깃발은 걸음이 자물쇠 안에서
                 # 켠다(T852 S8) — 여기서 켜 두지 않는다.
+                # 🔴 T1170 — 이 걸음이 **선언한 조기 분**의 것인지(`early`)를 걸음까지 넘긴다.
+                #    봉 사이 걸음은 전부 `early=True`(= `step_early` 길)로 불려, 짧은 축만의 걸음
+                #    (:15 · :45)이 같은 봉 차례의 조기 줄을 미리 세워 버렸다(`_one_step` 의 Note).
                 ran = False
                 for attempt in range(STEP_REDO_TRIES + 1):
-                    ran = await self._one_step(early=True, sub_at=sub_at)
+                    ran = await self._one_step(early=True, sub_at=sub_at, early_minute=early)
                     if ran or attempt == STEP_REDO_TRIES:
                         break
                     await asyncio.sleep(STEP_REDO_WAIT)
@@ -6496,12 +6535,22 @@ class LiveRunner:
                 },
             )
 
-    async def _one_step(self, *, early: bool = False, sub_at: datetime | None = None) -> bool:
+    async def _one_step(
+        self,
+        *,
+        early: bool = False,
+        sub_at: datetime | None = None,
+        early_minute: bool | None = None,
+    ) -> bool:
         """봉 하나를 판정하고 주문까지 낸다 — **한 번에 하나만 돈다**.
 
         Args:
-            early: 조기 진입 판정(정해진 분 · `Session.step_early`)인가. 기본은 닫힌 봉 판정.
+            early: 봉 사이 걸음(`Session.step_early` 길 — 조기 진입 분 · 짧은 축 봉 마감)인가.
+                기본은 닫힌 봉 판정.
             sub_at: 봉 사이 걸음이 볼 짧은 축 봉의 마감 시각(T973 · `early` 일 때만 뜻이 있다).
+            early_minute: 봉 사이 걸음이 **선언한 조기 분**(`early_entry.minute`)의 것인가 — 봉 사이
+                시계(`_keep_early_clock`)가 넘긴다. None 이면 `early` 와 같다(조기 분만 깨우던 옛
+                부름). 같은 봉 차례 줄(`_rank_turn`)만 읽는다 — 세션에 넘기는 깃발은 그대로다.
 
         Returns:
             걸음이 **돌았으면** 참. 다른 걸음 · 감시가 자물쇠를 쥐고 있어 건너뛰었거나, 가격 축이
@@ -6533,6 +6582,13 @@ class LiveRunner:
 
             ⭐ **기다리지 않고 건너뛴다.** 줄을 세우면 밀린 걸음이 뒤늦게 옛 값으로
             판정한다 — 방아쇠는 1초 뒤에 어차피 다시 온다.
+
+            🔴 T1170(2026-12-04 실서버) — 봉 사이 걸음은 전부 `early=True` 로 불린다(세션의
+            `step_early` 길). 그 값을 같은 봉 차례 줄에 그대로 넘겨, 짧은 축만의 걸음(:15)이 열쇠
+            `<봉 시작>|early` 로 조기 줄을 미리 세웠다 — 안 올 판을 `wait_s` 다 기다린 뒤 걸었고
+            (그 걸음의 짧은 축 다리 진입이 그만큼 늦음), :30 진짜 조기 걸음의 판들은 이미 선 줄에
+            "늦게 온 판" 으로 붙어 **도착 차례**로 걸었다. 줄에는 조기 분인지(`early_minute`)를
+            넘긴다.
         """
         # ⛔ **`locked()` 와 `acquire()` 사이에 await 가 없다** — 그래서 이 검사는
         #    asyncio 에서 안전하다. 사이에 다른 코드를 넣으면 그 순간 다시 깨진다.
@@ -6550,7 +6606,15 @@ class LiveRunner:
             self._sub_at = sub_at if early else None
             # ⭐ T1162 ⑥ — 같은 신호 봉 진입 차례(`same_bar_rank`)를 선언한 판은 그 봉의 다른 판과
             #    줄을 서서 수익 작은 종목부터 걷는다. 차례는 주문까지 보낸 뒤(`place`) 넘긴다.
-            self._rank_release = await self._rank_turn(early=early, sub_at=sub_at)
+            #    🔴 T1170 — 조기 줄에는 **선언한 조기 분의 걸음만** 선다. 짧은 축만의 봉 사이
+            #    걸음은 줄에 안 서고 자격만 적는다(`_rank_turn` 의 `early=False · sub_at`).
+            rank_early = early and early_minute is not False
+            if early and not rank_early and sub_at is None:
+                # 조기 분도 아니고 볼 짧은 축 봉도 없는 봉 사이 걸음(시계가 건너뛰는 꼴) — 신호 봉
+                # 마감 걸음이 아니니 마감 줄에 세우지 않는다.
+                self._rank_release = None
+            else:
+                self._rank_release = await self._rank_turn(early=rank_early, sub_at=sub_at)
             try:
                 await self._walk_once()
             finally:
@@ -6567,11 +6631,21 @@ class LiveRunner:
     _rank_refs: dict[datetime, Decimal | None] | None = None
     """T1162 ⑥ — 앞 N 봉 봉 종가 기억(판마다 · 처음 쓸 때 만든다)."""
 
-    def _end_rank_turn(self) -> None:
-        """줄 차례를 넘긴다 — 여러 번 불러도 한 번만 일한다."""
+    def _end_rank_turn(self, laps: _Laps | None = None) -> None:
+        """줄 차례를 넘긴다 — 여러 번 불러도 한 번만 일한다.
+
+        Args:
+            laps: 걸음 구간 시간(진입 주문까지 보낸 자리에서 넘길 때만 준다) — 차례를 쥔 동안
+                어디서 시간을 썼는지 `live_rank_turn_held` 로 남긴다(T1170 · 재기만 한다).
+        """
         release, self._rank_release = self._rank_release, None
-        if release is not None:
-            release()
+        if release is None:
+            return
+        release()
+        if laps is not None:
+            # 재는 기록이 걸음 뒤쪽(손절 확인 · 대조 · 저장)을 막지 않게 삼킨다(#8-1).
+            with contextlib.suppress(Exception):
+                self._log.info("live_rank_turn_held", payload=laps.payload())
 
     async def _rank_turn(
         self, *, early: bool, sub_at: datetime | None
@@ -6579,7 +6653,8 @@ class LiveRunner:
         """같은 신호 봉 진입 차례에 줄을 선다 (T1162 ⑥ · 선언 `same_bar_rank`).
 
         Args:
-            early: 조기 진입 걸음(정해진 분)인가.
+            early: **선언한 조기 분**의 걸음인가 — 봉 사이 걸음이라는 뜻이 아니다(`_one_step` 이
+                `early_minute` 로 가려 넘긴다 · T1170).
             sub_at: 봉 사이 짧은 축 걸음이면 그 시각. 짧은 축만의 걸음(:15 · :45)은 줄에 안 서고,
                 조기 분과 겹친 걸음(:30)은 조기 줄에 선다 — `step_early(sub_at)` 이 그 걸음에서
                 조기 진입도 본다.
@@ -6637,7 +6712,9 @@ class LiveRunner:
             )
             return release
         except Exception as exc:  # 줄은 차례만 정한다 — 실패가 걸음을 막지 않는다
-            self._log.warning("live_rank_turn_failed", payload={"error": str(exc)[:200]})
+            self._log.warning(
+                "live_rank_turn_failed", payload={"error": f"{type(exc).__name__}: {exc}"[:200]}
+            )
             return None
 
     async def _rank_ref(self, at: datetime) -> Decimal | None:
@@ -6658,8 +6735,11 @@ class LiveRunner:
                 self._quotes.get_candles(self.instrument, frame, at, at + span), 3.0
             )
         except Exception as exc:
+            # 예외 형 이름을 같이 남긴다 — 시한 초과(`TimeoutError`)는 글이 비어 원인이 안 보였다
+            # (T1170 · 2026-12-04 실서버 `error=''`).
             self._log.warning(
-                "live_rank_ref_unread", payload={"at": at.isoformat(), "error": str(exc)[:120]}
+                "live_rank_ref_unread",
+                payload={"at": at.isoformat(), "error": f"{type(exc).__name__}: {exc}"[:120]},
             )
             return None  # 기억하지 않는다 — 다음 신호 봉에 다시 묻는다
         got = next((c.close for c in rows if c.ts == at), None)
@@ -6944,8 +7024,11 @@ class LiveRunner:
         # T852 — 앞단의 뒷정리(막힌 청산 다시 닫기 · 이어받기 다시 묻기)가 던져도 **이 봉의
         # 판정은 한다**. 예전에는 그 예외 하나가 봉 판정을 통째로 건너뛰게 했다.
         head: list[Exception] = []
+        # T1170 — 구간별 걸린 시간(재기만 한다 · 줄 차례를 쥔 걸음이면 넘길 때 남긴다).
+        laps = _Laps()
         await self._stage("retry_share_exits", self._retry_share_exits(), head)
         await self._stage("retry_adopt", self._retry_adopt(), head)
+        laps.mark("housekeeping")
         # 🔴 **체결 판정용 봉을 먼저 채운다.** `Session._tick()` 은 `STEP_FRAME`(5m) 의
         #    마지막 봉으로 **진입가와 체결·청산**을 정하는데, 라이브에서 그 축은 웹소켓이
         #    구독하지 않아 **시드 이후 한 번도 갱신되지 않았다.**
@@ -6995,12 +7078,15 @@ class LiveRunner:
         # T852 — 가격 축 조회가 던져도 아래 `price_drift()` 가 "뒤처졌나" 로 가른다(뒤처졌으면
         # 판정을 미루고, 이미 받아 둔 봉이 충분하면 그대로 판정한다).
         await self._stage("refresh_price", self.refresh(self.price_frame), head)
+        laps.mark("refresh_price")
         # 🔴 T372 — 판정 축이 막 닫혔는데 가격 축 마지막 봉이 그보다 이르면(대개 5분 낡은 :50 봉)
         #    TTL 을 무시하고 잠깐 다시 받는다. 안 그러면 진입가 · 진입 시각이 그 낡은 봉으로 적힌다.
         await self._catch_up_price_frame()
+        laps.mark("catch_up_price")
         # 🔴 2026-10-06 — 판정이 읽는 다른 축(일봉 · 4H)도 막 닫힌 봉을 받아 둔다
         #    (일봉 신호 A 가 늘 막혔다 · `_stale_decision_frames`).
         await self._catch_up_decision_frames()
+        laps.mark("catch_up_decision")
         # 🔴 **채웠는데도 뒤처져 있으면 판정하지 않는다** (T15-3). 위 `refresh` 가 조용히
         #    실패했을 수 있고, 그 상태로 판정하면 계획과 진입가가 다른 시점에서 나온다.
         #
@@ -7021,6 +7107,7 @@ class LiveRunner:
         # 🔴 **판정 전에 우편함을 채운다** (T19 ⑤). 세션은 동기라 네트워크를 못
         #    기다린다 — 여기서 거래소에 묻고 넣어 둬야 그 걸음이 채워진 것을 본다.
         await self._pump_fills()
+        laps.mark("pump_fills")
         # 🔴 펀딩 요율 주입 (0.8.1) — 세션은 네트워크를 모르므로 여기서 넣는다.
         #    실패는 None = 게이트 잠듦 (보수 방향이며 로그는 남긴다).
         try:
@@ -7037,11 +7124,17 @@ class LiveRunner:
         except Exception as exc:
             self._session.recent_funding = None
             self._log.warning("live_funding_unreadable", payload={"error": str(exc)[:120]})
+        laps.mark("funding")
         await self._inject_ref_regime()
+        laps.mark("ref_regime")
         await self._inject_market_values()
+        laps.mark("market_values")
         await self._inject_venue()
+        laps.mark("venue")
         await self._inject_announcements()
+        laps.mark("announcements")
         await self._inject_market_lock(datetime.now(UTC))
+        laps.mark("market_lock")
         before = next(
             (item for item in self._session.ledger.records if item.outcome is Outcome.OPEN),
             None,
@@ -7058,6 +7151,7 @@ class LiveRunner:
         else:
             shot = self._session.step_early(self._sub_at)
         took_ms = (time.perf_counter() - started) * MS_PER_S
+        laps.mark("step")
         self.step_ms.append(took_ms)
         if took_ms >= STEP_SLOW_MS:
             # ⭐ T265 — 걸음은 이벤트 루프 **위에서** 돈다. 이 시간만큼 API·다른 판·MCP 가
@@ -7112,8 +7206,13 @@ class LiveRunner:
         waiting = list(self._exit_state()[0].values())
         if waiting:
             self._void_conflicting_entries(waiting, reverting=False)
+        laps.mark("apply_exit")
         await self._stage("place", self._place(), faults)
-        self._end_rank_turn()  # T1162 ⑥ — 진입 주문을 보냈으면 다음 판에 차례를 넘긴다
+        laps.mark("place")
+        # T1162 ⑥ — 진입 주문을 보냈으면 다음 판에 차례를 넘긴다. 펀드 문 · 크기 · 증거금 맞춤은
+        # 판정(`step`)과 주문(`place`) 안이라 이보다 앞에서는 못 넘긴다(걸음 차례 = 문 차례).
+        # T1170 — 차례를 쥔 동안 구간별로 걸린 시간을 같이 남긴다(`live_rank_turn_held`).
+        self._end_rank_turn(laps)
         # 🔴 **부탁받은 지정가를 보낸다** (T19 ⑤). 판정 뒤라야 이 걸음에서 새로 생긴
         #    부탁까지 나간다.
         await self._stage("pump_orders", self._pump_orders(), faults)
