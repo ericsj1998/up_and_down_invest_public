@@ -15,6 +15,13 @@
 다음 정시가 다시 한다(그동안 러너는 그 정산을 모름으로 읽고 확정하지 않는다 · 규칙 #8). 가장 새
 정산이 앞 정산보다 종목이 눈에 띄게 적으면(거래소가 아직 다 안 적었다) 그 줄만 다음으로 미룬다.
 
+🔴 **못 받은 심볼은 그 돌림 안에서 다시 받는다** (T1171 · 2026-12-04). 심볼이 수백 개라 몇 % 만
+못 받아도 "한 번에 전부" 는 사실상 안 나온다(실서버 첫 돌림 655 가운데 116 실패 · 줄 0). 못 받으면
+쉬고(잇달아 못 받으면 두 배씩 · 원천이 `Retry-After` 를 주면 그 값을 지킨다) 한 바퀴 뒤 못 받은
+것만 다시 받는다. 바퀴 수 · 쉰 시간 합에 상한이 있고, 그래도 남으면 위 원칙대로 안 적는다. 공개 API
+길은 심볼을 다 받아야 줄이 나오므로 돌림이 끊기면(재기동) 받은 것은 버려지고 다음 돌림이 전부 다시
+받는다(아카이브 길은 달마다 적으므로 적힌 달은 다시 안 받는다).
+
 값 셈은 연구 표(T1059 표 스크립트)와 같다: 요율 x 격자 시간 ÷ 정산 간격 x 100 을
 부동소수로 셈하고 가운데값을 그 정확한 십진 표현으로 적는다. 정산 간격은 그 심볼의 앞 정산과의
 시간 차로 읽는다(간격이 바뀐 계약도 그 정산의 간격으로 맞춘다).
@@ -22,18 +29,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import statistics
 from array import array
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Sequence
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Protocol
+from pathlib import Path
+from typing import Any, Protocol, cast
 
 import sqlalchemy as sa
+import yaml
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from updown.analysis.announcements import DEFAULT_CONFIG_PATH, AnnouncementConfigError
 from updown.analysis.indicators.market_lock import floor_hours
 from updown.analysis.playbook.types import FundingRankRule, Playbook
 from updown.common.db.models.market import MarketFundingSettle
@@ -44,17 +55,35 @@ _logger = get_logger("orchestration.rebalancer.funding_job")
 FundingRow = tuple[datetime, Decimal | None, int]
 """`(정산 시각, 가운데값 % | None, 종목 수)` — 값이 없는 줄은 종목 0(그 정산에 펀딩이 없었다)."""
 
+_WAIT_DOUBLINGS = 16
+"""잇달아 못 받을 때 쉼을 두 배로 늘리는 횟수의 상한 — 셈이 넘치지 않게(값은 설정 상한이 묶는다)."""
+_ERROR_TEXT = 300
+"""기록에 남기는 오류 글 길이 — 넘으면 앞 절반과 꼬리 절반을 남긴다(요청 글에 이유가 안 묻히게)."""
+_CAUSE_DEPTH = 6
+"""오류의 원인 사슬을 따라 내려가는 깊이의 상한."""
+
 
 @dataclass(frozen=True, slots=True)
 class FundingJobConfig:
-    """정산 펀딩 작업 설정.
+    """정산 펀딩 작업 설정(`config/announcements.yml` 의 `funding_job` 블록 · 없으면 이 기본값).
 
     Attributes:
         pace_s: 원천 호출 사이 최소 간격(초) — 바이낸스 정산 펀딩 길은 IP 마다 5 분 500 번이라
-            0.65 초(5 분 약 460 번).
+            0.65 초(5 분 약 460 번). 다른 IP 에서 이 간격으로 심볼 655 개가 실패 없이 받아졌다
+            (2026-12-04 실측 · 459.5 초). 늘리면 한도 여유는 생기지만 정산 정시의 줄이 그만큼 늦게
+            적힌다 — 그 줄을 정시 뒤 몇 분 안에 읽는 작업이 있으면 같이 따져야 한다.
         settle_s: 정산 뒤 이 초가 지나야 그 정산을 받는다(거래소가 그 정산을 적을 틈).
         extra_days: 선언 창(`window_days`) 위에 더 채우는 일수.
         thin_ratio: 가장 새 정산의 종목 수가 앞 정산의 이 비율 아래면 그 줄은 미룬다.
+        archive_pace_s: 월간 아카이브 요청 사이 최소 간격(초).
+        archive_lag_days: 달이 끝나고 이 일수가 지나야 그 달을 아카이브에서 받는다.
+        source_tries: 원천 읽개가 호출 하나를 스스로 다시 보내는 횟수. 1 = 다시 받기는 이 작업만
+            한다(막힌 동안 같은 호출을 거듭 두드리지 않는다).
+        retry_rounds: 못 받은 심볼만 모아 다시 받는 바퀴 수(첫 바퀴 뒤). 0 이면 다시 안 받는다.
+        fail_wait_s: 심볼 하나를 못 받은 뒤 다음 호출까지 쉬는 초 — 잇달아 못 받으면 두 배씩.
+        fail_wait_max_s: 그 쉼의 상한(초). 원천이 `Retry-After` 를 더 길게 주면 그 값을 지킨다.
+        retry_budget_s: 한 돌림에서 못 받아 쉰 초의 합 상한 — 다음 쉼이 이를 넘기면 그 돌림을
+            접는다(줄을 안 적고 다음 정시가 다시).
     """
 
     pace_s: float = 0.65
@@ -63,6 +92,60 @@ class FundingJobConfig:
     thin_ratio: float = 0.9
     archive_pace_s: float = 0.05
     archive_lag_days: int = 3
+    source_tries: int = 1
+    retry_rounds: int = 3
+    fail_wait_s: float = 20.0
+    fail_wait_max_s: float = 300.0
+    retry_budget_s: float = 2400.0
+
+    def __post_init__(self) -> None:
+        """값이 말이 되는지 — 띄우기 전에 터뜨린다(절대 규칙 #8)."""
+        if self.pace_s < 0 or self.archive_pace_s < 0:
+            raise AnnouncementConfigError(
+                f"funding_job 간격이 음수다: {self.pace_s} · {self.archive_pace_s}"
+            )
+        if self.source_tries < 1 or self.retry_rounds < 0:
+            raise AnnouncementConfigError(
+                f"funding_job.source_tries({self.source_tries}) ≥ 1 · "
+                f"retry_rounds({self.retry_rounds}) ≥ 0 이어야 한다"
+            )
+        if self.fail_wait_s < 0 or self.fail_wait_max_s < self.fail_wait_s:
+            raise AnnouncementConfigError(
+                f"funding_job.fail_wait_s({self.fail_wait_s}) ≥ 0 · "
+                f"fail_wait_max_s({self.fail_wait_max_s}) ≥ fail_wait_s 이어야 한다"
+            )
+        if self.retry_budget_s < 0:
+            raise AnnouncementConfigError(f"funding_job.retry_budget_s: {self.retry_budget_s}")
+
+
+def load_funding_job_config(path: Path = DEFAULT_CONFIG_PATH) -> FundingJobConfig:
+    """`funding_job` 블록을 읽는다 — 없으면 기본값 · 모르는 칸은 거절한다.
+
+    Args:
+        path: 설정 파일(사건 작업들과 같은 파일).
+
+    Returns:
+        작업 설정.
+
+    Raises:
+        AnnouncementConfigError: 모르는 칸(오타로 값이 조용히 기본값이 되는 것을 막는다 · #8) ·
+            말이 안 되는 값.
+    """
+    if not path.exists():
+        return FundingJobConfig()
+    raw = cast("dict[str, Any]", yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    body = cast("dict[str, Any]", raw.get("funding_job") or {})
+    extra = sorted(set(body) - {f.name for f in fields(FundingJobConfig)})
+    if extra:
+        raise AnnouncementConfigError(f"funding_job 에 모르는 칸: {extra}")
+    whole = {"settle_s", "extra_days", "archive_lag_days", "source_tries", "retry_rounds"}
+    try:
+        values = {
+            name: int(value) if name in whole else float(value) for name, value in body.items()
+        }
+    except (TypeError, ValueError) as exc:
+        raise AnnouncementConfigError(f"funding_job 값이 수가 아니다: {body}") from exc
+    return FundingJobConfig(**cast("dict[str, Any]", values))
 
 
 class FundingSource(Protocol):
@@ -238,6 +321,9 @@ class FundingOutcome:
         deferred: 종목이 얇아 미룬 가장 새 정산(없으면 None).
         reason: `skipped` 의 까닭.
         latest: 이번에 적은 가장 새 정산과 그 가운데값 · 종목 수(관측용).
+        retried: 처음엔 못 받았다가 다시 받아 받은 심볼 수.
+        rounds: 다시 받은 바퀴 수(첫 바퀴 빼고).
+        waited_s: 못 받아 쉰 초의 합.
     """
 
     market: str
@@ -248,11 +334,173 @@ class FundingOutcome:
     deferred: datetime | None = None
     reason: str = ""
     latest: FundingRow | None = None
+    retried: int = 0
+    rounds: int = 0
+    waited_s: float = 0.0
 
 
 def month_after(year: int, month: int) -> datetime:
     """그 달 다음 달 1 일 0 시(UTC)."""
     return datetime(year + month // 12, month % 12 + 1, 1, tzinfo=UTC)
+
+
+def error_fields(exc: BaseException) -> dict[str, Any]:
+    """오류에서 기록할 칸 — 형 이름 · 응답 상태 · `Retry-After` · 글(길면 앞과 꼬리).
+
+    Args:
+        exc: 원천이 던진 예외. 원인 사슬(`__cause__`)을 따라 내려가며 상태를 찾는다.
+
+    Returns:
+        `{error_type, status, retry_after_s, error}`. `error_type` 은 형 이름에 전송 예외 이름
+        (`ReadTimeout` 등)이 있으면 붙인다. 상태 · `Retry-After` 를 모르면 None.
+
+    Note:
+        앞부분만 남기면 요청 글이 자리를 다 먹어 "왜" 가 안 보였다(2026-12-04 실서버 — 한도인지 ·
+        시간 초과인지 · 빈 응답인지 기록으로 가를 수 없었다 · 규칙 #8).
+    """
+    status: int | None = None
+    retry_after: float | None = None
+    transport = ""
+    cur: BaseException | None = exc
+    for _ in range(_CAUSE_DEPTH):
+        if cur is None:
+            break
+        found = getattr(cur, "status_code", None)
+        if status is None and isinstance(found, int):
+            status = found
+        hint = getattr(cur, "retry_after_s", None)
+        if retry_after is None and isinstance(hint, int | float) and hint >= 0:
+            retry_after = float(hint)
+        name = getattr(cur, "exc_type", "")
+        if not transport and isinstance(name, str):
+            transport = name
+        cur = cur.__cause__
+    text = str(exc)
+    if len(text) > _ERROR_TEXT:
+        half = _ERROR_TEXT // 2
+        text = f"{text[:half]} … {text[-half:]}"
+    kind = type(exc).__name__
+    return {
+        "error_type": f"{kind}/{transport}" if transport else kind,
+        "status": status,
+        "retry_after_s": retry_after,
+        "error": text,
+    }
+
+
+def fail_wait(cfg: FundingJobConfig, streak: int, retry_after: float | None) -> float:
+    """못 받은 뒤 다음 호출까지 쉴 초.
+
+    Args:
+        cfg: 설정.
+        streak: 잇달아 못 받은 수(이번 것 포함 · 1 부터).
+        retry_after: 원천이 준 `Retry-After`(초). 없으면 None.
+
+    Returns:
+        `fail_wait_s` 를 잇달아 못 받을 때마다 두 배(상한 `fail_wait_max_s`). 원천이 더 길게 쉬라고
+        했으면 그 값 — 그보다 일찍 다시 보내지 않는다(한도에 걸린 채 두드리면 막힘이 길어진다).
+    """
+    grown = cfg.fail_wait_s * 2 ** min(max(streak, 1) - 1, _WAIT_DOUBLINGS)
+    base = min(grown, cfg.fail_wait_max_s)
+    return base if retry_after is None else max(base, retry_after)
+
+
+@dataclass(slots=True)
+class _Fetch:
+    """심볼 받기 한 번의 결과.
+
+    Attributes:
+        failed: 끝내 못 받은 심볼(시한으로 접었으면 시도하지 못한 것도 든다).
+        retried: 다시 받아 받은 심볼 수.
+        rounds: 다시 받은 바퀴 수.
+        waited_s: 못 받아 쉰 초의 합.
+        over_budget: 쉰 시간 상한 때문에 접었나.
+    """
+
+    failed: list[str] = field(default_factory=list[str])
+    retried: int = 0
+    rounds: int = 0
+    waited_s: float = 0.0
+    over_budget: bool = False
+
+
+async def _fetch_symbols(
+    source: FundingSource,
+    symbols: Sequence[str],
+    start: datetime,
+    end: datetime,
+    cfg: FundingJobConfig,
+    fold: Callable[[list[tuple[datetime, Decimal]]], None],
+    sleep: Callable[[float], Awaitable[None]],
+) -> _Fetch:
+    """심볼마다 정산 펀딩을 받아 `fold` 에 넘긴다 — 못 받은 것은 한 바퀴 뒤 다시 받는다.
+
+    Args:
+        source: 원천(호출 사이 간격은 원천이 지킨다 — 다시 받기도 같은 원천을 지나므로 같은 간격).
+        symbols: 받을 심볼.
+        start: 받을 첫 정산(포함).
+        end: 받을 마지막 정산(포함).
+        cfg: 설정(바퀴 수 · 쉼 · 쉰 시간 상한).
+        fold: 받은 심볼의 줄을 넘겨받는 함수(심볼마다 한 번만 불린다).
+        sleep: 쉬는 함수(시험이 가짜를 넣는다).
+
+    Returns:
+        못 받은 심볼과 다시 받기 통계.
+
+    Note:
+        못 받을 때마다 기록하고(형 · 상태 · `Retry-After` · 쉴 초) 쉰다 — 한도에 걸린 동안 다음
+        심볼을 바로 두드리면 못 받는 심볼만 늘고 막힘이 길어진다. 다음 쉼이 쉰 시간 상한을 넘기면
+        거기서 접는다(남은 심볼은 못 받은 것으로 센다 · 줄은 안 적힌다).
+    """
+    out = _Fetch()
+    pending = list(symbols)
+    streak = 0
+    while True:
+        failed: list[str] = []
+        last_round = out.rounds >= cfg.retry_rounds
+        for k, symbol in enumerate(pending):
+            try:
+                rows = await source.funding_history(symbol, start, end)
+            except Exception as exc:
+                failed.append(symbol)
+                streak += 1
+                found = error_fields(exc)
+                # 마지막 바퀴의 마지막 심볼 뒤에는 다시 보낼 것이 없다 — 쉬지 않는다.
+                wait = (
+                    0.0
+                    if last_round and k == len(pending) - 1
+                    else fail_wait(cfg, streak, found["retry_after_s"])
+                )
+                over = out.waited_s + wait > cfg.retry_budget_s
+                _logger.warning(
+                    "funding_settle_symbol_failed",
+                    payload={
+                        "symbol": symbol,
+                        "round": out.rounds,
+                        **found,
+                        "streak": streak,
+                        "wait_s": round(wait, 1),
+                        "waited_s": round(out.waited_s, 1),
+                        "over_budget": over,
+                    },
+                )
+                if over:
+                    out.failed = failed + pending[k + 1 :]
+                    out.over_budget = True
+                    return out
+                if wait > 0:
+                    await sleep(wait)
+                    out.waited_s += wait
+                continue
+            streak = 0
+            if out.rounds:
+                out.retried += 1
+            fold(rows)
+        if not failed or last_round:
+            out.failed = failed
+            return out
+        out.rounds += 1
+        pending = failed
 
 
 async def _archive_month(
@@ -278,7 +526,7 @@ async def _archive_month(
             failed += 1
             _logger.warning(
                 "funding_archive_failed",
-                payload={"symbol": name, "month": f"{year}-{month:02d}", "error": str(exc)[:120]},
+                payload={"symbol": name, "month": f"{year}-{month:02d}", **error_fields(exc)},
             )
             continue
         if rows is None:
@@ -313,6 +561,7 @@ async def run_funding_settles(
     now: datetime,
     cfg: FundingJobConfig,
     archive: FundingArchive | None = None,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> FundingOutcome:
     """창 안의 빈 정산 줄을 받아 적는다 — 다 있으면 원천에 묻지 않는다.
 
@@ -325,9 +574,11 @@ async def run_funding_settles(
         archive: 월간 아카이브(폐지 심볼 포함). 주면 끝난 지 `archive_lag_days` 가 지난 달의 빈
             정산은 아카이브에서 받는다(처음 채우기의 생존 편향을 없앤다). 그 달 파일이 하나도 없으면
             (아직 안 냈다) 공개 API 로 받는다.
+        sleep: 못 받은 뒤 쉬는 함수(시험이 가짜를 넣는다).
 
     Returns:
-        무엇을 했는지(아카이브 · 공개 API 로 적은 줄을 합쳐 센다).
+        무엇을 했는지(아카이브 · 공개 API 로 적은 줄을 합쳐 센다). 못 받은 심볼은 그 돌림 안에서
+        다시 받고(`_fetch_symbols`), 그래도 남으면 줄을 안 적고 못 받은 수를 싣는다.
     """
     market = rule.table_market
     settle = rule.settle_hours
@@ -380,16 +631,13 @@ async def run_funding_settles(
     end = missing[-1]
     want = set(missing)
     values: dict[datetime, array[float]] = {at: array("d") for at in missing}
-    failed = 0
-    for symbol in symbols:
-        try:
-            rows = await source.funding_history(symbol, start, end)
-        except Exception as exc:
-            failed += 1
-            _logger.warning(
-                "funding_settle_symbol_failed", payload={"symbol": symbol, "error": str(exc)[:120]}
-            )
-            continue
+
+    def fold(rows: list[tuple[datetime, Decimal]]) -> None:
+        """받은 심볼 하나의 줄을 정산마다의 값 배열에 넣는다.
+
+        Args:
+            rows: 그 심볼의 `(정산 시각, 요율)` 오름차순.
+        """
         for k, (at, rate) in enumerate(rows):
             if at not in want:
                 continue
@@ -398,14 +646,23 @@ async def run_funding_settles(
             hours = interval_of(prev, at, nxt, settle)
             # 연구 표와 같은 순서의 부동소수 셈(요율 x 격자 ÷ 간격 x 100)
             values[at].append(float(rate) * float(settle) / hours * 100)
-    if failed:
+
+    fetch = await _fetch_symbols(source, symbols, start, end, cfg, fold, sleep)
+    if fetch.failed:
         return FundingOutcome(
             market=market,
             action="skipped" if not archived else "computed",
             written=archived,
             symbols=len(symbols),
-            failed=failed,
-            reason="못 받은 심볼이 있다 — 부분 자료로 줄을 안 적는다",
+            failed=len(fetch.failed),
+            reason=(
+                "못 받아 쉰 시간이 상한을 넘었다 — 이 돌림을 접는다(부분 자료로 줄을 안 적는다)"
+                if fetch.over_budget
+                else "다시 받아도 못 받은 심볼이 있다 — 부분 자료로 줄을 안 적는다"
+            ),
+            retried=fetch.retried,
+            rounds=fetch.rounds,
+            waited_s=fetch.waited_s,
         )
     out: list[FundingRow] = []
     deferred: datetime | None = None
@@ -429,6 +686,9 @@ async def run_funding_settles(
             symbols=len(symbols),
             deferred=deferred,
             reason="새 정산이 아직 얇다 — 다음에 다시",
+            retried=fetch.retried,
+            rounds=fetch.rounds,
+            waited_s=fetch.waited_s,
         )
     await store.add(market, out)
     return FundingOutcome(
@@ -438,6 +698,9 @@ async def run_funding_settles(
         symbols=len(symbols),
         deferred=deferred,
         latest=out[-1],
+        retried=fetch.retried,
+        rounds=fetch.rounds,
+        waited_s=fetch.waited_s,
     )
 
 
@@ -461,8 +724,11 @@ __all__ = [
     "FundingSettleStore",
     "FundingSource",
     "FundingStore",
+    "error_fields",
+    "fail_wait",
     "funding_rules_of",
     "interval_of",
+    "load_funding_job_config",
     "run_funding_settles",
     "settle_grid",
 ]

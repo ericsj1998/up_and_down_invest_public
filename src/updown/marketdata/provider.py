@@ -494,11 +494,14 @@ class MarketDataProvider:
             raise BaseExceptionGroup("조회 클라이언트 종료 실패", failures)
 
 
-def universe_source(*, pace_s: float = 0.25) -> BinanceUniverseSource:
+def universe_source(*, pace_s: float = 0.25, max_tries: int = 4) -> BinanceUniverseSource:
     """분기 우주 순위 재료 읽기 — **조회 경로의 유일한 획득 지점** (절대 규칙 #0 · T758).
 
     Args:
         pace_s: 호출 사이 최소 간격(초).
+        max_tries: 호출 하나를 소스가 스스로 다시 보내는 횟수(클라이언트 자체 재시도 위에). 다시
+            받기를 스스로 맡는 작업(호출 한도가 좁은 길)은 1 을 준다 — 막힌 동안 같은 호출을 거듭
+            두드리지 않게.
 
     Returns:
         바이낸스 USDT-M **실거래 공개 주소** 위의 읽기 전용 소스. 데모(테스트넷) 프로세스에서도
@@ -507,7 +510,9 @@ def universe_source(*, pace_s: float = 0.25) -> BinanceUniverseSource:
         한다
         (`await source.aclose()`).
     """
-    return BinanceUniverseSource(BinanceClient(base_url=LIVE_BASE), pace_s=pace_s)
+    return BinanceUniverseSource(
+        BinanceClient(base_url=LIVE_BASE), pace_s=pace_s, max_tries=max_tries
+    )
 
 
 def funding_archive(*, pace_s: float = 0.05) -> BinanceFundingArchive:

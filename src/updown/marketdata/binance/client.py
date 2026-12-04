@@ -27,15 +27,27 @@ _MAX_TRIES = 4
 class BinanceApiError(RuntimeError):
     """바이낸스 호출 실패 — 상태코드·본문을 담는다 (규칙 #8: 조용한 실패 금지)."""
 
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after_s: float | None = None,
+        exc_type: str = "",
+    ) -> None:
         """메시지와 상태코드를 담는다.
 
         Args:
             message: 사람이 읽을 이유 — 경로와 응답 요약.
             status_code: HTTP 상태. 전송 실패(타임아웃·연결)면 None.
+            retry_after_s: 응답의 `Retry-After`(초). 없으면 None — 한도에 걸린 호출을 부르는 쪽이
+                얼마나 쉬고 다시 보낼지 정하는 데 쓴다.
+            exc_type: 전송 예외의 클래스 이름(`ReadTimeout` 등). 응답이 있었으면 빈 문자열.
         """
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after_s = retry_after_s
+        self.exc_type = exc_type
 
 
 class BinanceClient:
@@ -126,6 +138,9 @@ class BinanceClient:
             parsed = await self._session().get_json(path, params=params)
         except OutboundError as exc:
             raise BinanceApiError(
-                f"바이낸스 오류 응답(GET {path}): {exc}", status_code=exc.status_code
+                f"바이낸스 오류 응답(GET {path}): {exc}",
+                status_code=exc.status_code,
+                retry_after_s=exc.retry_after_s,
+                exc_type=exc.exc_type,
             ) from exc
         return cast("list[Any] | dict[str, Any]", parsed)

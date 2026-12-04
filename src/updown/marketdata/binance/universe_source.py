@@ -30,7 +30,34 @@ _MINUTE_WEIGHT = 2400
 
 
 class UniverseSourceError(RuntimeError):
-    """순위 재료를 온전히 받지 못했다 — 이전 분기 목록을 유지할 일이다."""
+    """순위 재료를 온전히 받지 못했다 — 이전 분기 목록을 유지할 일이다.
+
+    Attributes:
+        status_code: 마지막 응답의 HTTP 상태. 전송 실패 · 모양 오류면 None.
+        retry_after_s: 마지막 응답의 `Retry-After`(초). 없으면 None.
+        exc_type: 마지막 전송 예외의 클래스 이름. 응답이 있었으면 빈 문자열.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after_s: float | None = None,
+        exc_type: str = "",
+    ) -> None:
+        """이유와 마지막 응답의 상태를 담는다(규칙 #8 — 왜 못 받았는지가 기록에 남게).
+
+        Args:
+            message: 사람이 읽을 이유.
+            status_code: 마지막 응답 상태.
+            retry_after_s: 마지막 응답의 `Retry-After`(초).
+            exc_type: 마지막 전송 예외의 클래스 이름.
+        """
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after_s = retry_after_s
+        self.exc_type = exc_type
 
 
 class InvalidSymbolStatusError(UniverseSourceError):
@@ -193,7 +220,13 @@ class BinanceUniverseSource:
                 if exc.status_code == 400 and "-1122" in str(exc):
                     raise InvalidSymbolStatusError(f"{path} {params} — {exc}") from exc
                 if attempt == self._max_tries:
-                    raise UniverseSourceError(f"{path} {params} — {exc}") from exc
+                    # 이유(상태 · 본문)를 앞에 둔다 — 기록이 글 앞부분만 남겨도 안 묻히게.
+                    raise UniverseSourceError(
+                        f"{path} — {exc} · 요청 {params}",
+                        status_code=exc.status_code,
+                        retry_after_s=exc.retry_after_s,
+                        exc_type=exc.exc_type,
+                    ) from exc
                 await asyncio.sleep(2.0**attempt)
         raise UniverseSourceError(f"{path} 재시도 소진")  # pragma: no cover - 위에서 끝난다
 

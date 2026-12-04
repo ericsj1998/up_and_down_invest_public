@@ -62,6 +62,9 @@ MAX_RETRY_AFTER_S = 120.0
 """
 DEFAULT_RETRIABLE = frozenset({HTTP_TOO_MANY_REQUESTS, 500, 502, 503, 504})
 """기본 재시도 상태 — 기다리면 풀리는 것만. 4xx 는 다시 보내도 같다."""
+RETRY_AFTER_NOTE_CAP_S = 86_400.0
+"""예외에 실어 주는 `Retry-After` 의 상한(하루) — 이 층은 `MAX_RETRY_AFTER_S` 까지만 스스로
+기다리고, 그보다 긴 값(밴 · 긴 창)은 부르는 쪽이 읽고 정한다. 잘못 읽은 거대한 값은 버린다."""
 MS = 1000
 
 
@@ -73,6 +76,8 @@ class OutboundError(RuntimeError):
         url: 요청 URL 또는 경로.
         status_code: 마지막 응답의 상태. 전송 오류만 났으면 None.
         body: 마지막 응답 본문 앞부분(진단용 · 최대 200자).
+        retry_after_s: 마지막 응답의 `Retry-After`(초). 없거나 못 읽었으면 None — 부르는 쪽이
+            다시 보내기 전에 얼마나 쉴지 정하는 데 쓴다.
     """
 
     def __init__(
@@ -84,6 +89,7 @@ class OutboundError(RuntimeError):
         status_code: int | None = None,
         body: str = "",
         exc_type: str = "",
+        retry_after_s: float | None = None,
     ) -> None:
         """예외를 만든다.
 
@@ -94,6 +100,7 @@ class OutboundError(RuntimeError):
             status_code: 마지막 응답 상태.
             body: 마지막 응답 본문 앞부분.
             exc_type: 마지막 전송 예외의 클래스 이름(`ReadTimeout` 등). 응답이 있었으면 빈 문자열.
+            retry_after_s: 마지막 응답의 `Retry-After`(초).
         """
         super().__init__(message)
         self.venue = venue
@@ -101,6 +108,7 @@ class OutboundError(RuntimeError):
         self.status_code = status_code
         self.body = body[:200]
         self.exc_type = exc_type
+        self.retry_after_s = retry_after_s
 
     @property
     def timed_out(self) -> bool:
@@ -381,6 +389,7 @@ class Outbound:
         last_body = ""
         last_reason = ""
         last_exc = ""
+        last_retry_after: float | None = None
         key = throttle_key or path
         for attempt in range(policy.max_retries + 1):
             throttle = self._throttle_of(key) if self._throttle_of is not None else None
@@ -404,6 +413,7 @@ class Outbound:
                 last_exc = type(exc).__name__
                 last_reason = f"{last_exc}: {exc}"[:160]
                 last_status = None
+                last_retry_after = None
                 if not await self._sleep_before_retry(attempt, path, last_reason, None):
                     break
                 continue
@@ -427,6 +437,7 @@ class Outbound:
             last_body = response.text[:200]
             last_reason = f"status={response.status_code}"
             last_exc = ""
+            last_retry_after = retry_after_seconds(response.headers, cap=RETRY_AFTER_NOTE_CAP_S)
             if not await self._sleep_before_retry(attempt, path, last_reason, response.headers):
                 break
         raise OutboundError(
@@ -436,6 +447,7 @@ class Outbound:
             status_code=last_status,
             body=last_body,
             exc_type=last_exc,
+            retry_after_s=last_retry_after,
         )
 
     async def get_json(
@@ -473,6 +485,7 @@ class Outbound:
                 url=url,
                 status_code=response.status_code,
                 body=response.text,
+                retry_after_s=retry_after_seconds(response.headers, cap=RETRY_AFTER_NOTE_CAP_S),
             )
         try:
             return response.json()

@@ -890,7 +890,8 @@ class TestFundingJob:
     def test_a_failed_symbol_writes_nothing(self) -> None:
         store = MemStore()
         source = FakeSource(self._fapi(), fail="BUSDT")
-        cfg = FundingJobConfig(pace_s=0, settle_s=0, extra_days=0)
+        # 다시 받기 사이 쉼은 0 초로(T1171 — 쉼 · 바퀴는 tests/test_funding_job_retry.py 가 본다)
+        cfg = FundingJobConfig(pace_s=0, settle_s=0, extra_days=0, fail_wait_s=0)
         out = asyncio.run(run_funding_settles(store, source, JOB_RULE, now=NOW, cfg=cfg))
         assert out.action == "skipped" and out.failed == 1 and store.data == {}
 
