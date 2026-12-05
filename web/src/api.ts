@@ -296,7 +296,7 @@ export type MarketGate = {
   legs: string[];
   value: string;
   rule: string;
-  /** "열림" · "쉼" · "모름"(모름 = 그 다리 새 진입 보류). */
+  /** "열림" · "쉼" · "모름"(모름 = 그 다리 새 진입 보류) · "첫 판정 전"(재기동 뒤 아직 안 읽음 — 보류 아님). */
   state: string;
   note: string;
 };
@@ -1316,6 +1316,23 @@ export function forecast(key: string, now = false): Promise<Forecast> {
   return request(`/walkforward/forecast/${key}${now ? "?now=true" : ""}`);
 }
 
+/**
+ * 같은 종목 · 시장의 **앞선 판**이 닫은 매매 (T1181 · 표시 전용).
+ *
+ * 종목 교체로 판이 바뀌면 매매가 옛 판 원장에 남아 새 판 차트가 빈다. 행 꼴은 `log` 와 같고
+ * 어느 판의 것인지(`run`) · 그 판의 예산(`budget`)이 붙는다.
+ */
+export type PriorTrade = Trade & { run: string; budget?: string | null };
+
+export type PriorTrades = { trades: PriorTrade[]; reason?: string };
+
+/** 옛 판 매매 — 판을 열 때 · 차트 창의 왼쪽 날이 바뀔 때만 부른다(폴링 안 함). */
+export function priorTrades(key: string, since?: string): Promise<PriorTrades> {
+  return request(
+    `/walkforward/prior_trades/${key}${since ? `?since=${encodeURIComponent(since)}` : ""}`,
+  );
+}
+
 /* ══ 라이브 ════════════════════════════════════════════ */
 
 /**
@@ -2228,6 +2245,8 @@ export type FundStatus = {
     slots: number;
     exposure: string;
     isolated: boolean;
+    /** 선언이 신규 진입만 끈 다리(열린 포지션은 청산까지 관리) — 1.56.5 서버부터. 옛 서버면 없다. */
+    entry_off?: boolean;
     /** 다리 손익(실현 + 미실현 · USDT) · 펀드 총자본 대비 % — 1.21.2 서버부터(2026-09-27). */
     realized?: string;
     unrealized?: string;

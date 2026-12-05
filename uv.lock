@@ -1628,7 +1628,7 @@ wheels = [
 
 [[package]]
 name = "updown"
-version = "1.56.4"
+version = "1.57.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

@@ -974,6 +974,78 @@ class RunStore:
             raise RunStoreError(f"AI 판을 못 읽었다: {exc}") from exc
         return out
 
+    async def prior_closed_trades(
+        self, key: str, *, since: datetime, limit: int
+    ) -> list[tuple[dict[str, Any], TradeRecord]]:
+        """같은 시장 · 종목 · 경로의 **앞선 판들**이 닫은 매매 — 판 화면 차트가 옛 판 상자를 그린다.
+
+        종목 교체(다리 묶음이 바뀌어 판을 거두고 새로 띄움)를 하면 매매가 옛 판 원장에 남아
+        새 판 화면의 차트가 빈다(T1181). 표시 전용이다 — 원장 · 판정은 이 값을 안 읽는다.
+
+        Args:
+            key: 지금 보고 있는 판의 짧은 id. 그 판의 시장 · 종목 · 실계좌 여부로 고른다.
+            since: 이 시각 이후에 닫힌 매매만(차트 창의 왼쪽 끝).
+            limit: 최근 것부터 이만큼.
+
+        Returns:
+            `({run, budget}, 매매)` 목록 — 진입이 늦은 것부터. 지금 판의 매매 · 열린 · 대기 매매 ·
+            이관(새 판으로 물려준 줄 — 새 판에 같은 매매가 있다)은 빠진다. 그 판이 없으면 빈 목록.
+
+        Raises:
+            RunStoreError: DB 에 닿을 수 없는 경우.
+        """
+        try:
+            async with self._factory() as session:
+                me = (
+                    await session.execute(
+                        sa.select(
+                            WalkforwardRun.id,
+                            WalkforwardRun.market,
+                            WalkforwardRun.symbol,
+                            WalkforwardRun.live,
+                        ).where(WalkforwardRun.key == key)
+                    )
+                ).first()
+                if me is None:
+                    return []
+                rows = (
+                    await session.execute(
+                        sa.select(
+                            WalkforwardTrade, WalkforwardRun.key, WalkforwardRun.margin_budget
+                        )
+                        .join(WalkforwardRun, WalkforwardRun.id == WalkforwardTrade.run_id)
+                        .where(
+                            WalkforwardRun.market == me.market,
+                            WalkforwardRun.symbol == me.symbol,
+                            WalkforwardRun.live.is_(me.live),
+                            WalkforwardRun.kind == RUN_SESSION,
+                            WalkforwardRun.id != me.id,
+                            WalkforwardTrade.opened_at.is_not(None),
+                            WalkforwardTrade.closed_at.is_not(None),
+                            WalkforwardTrade.exit_price.is_not(None),
+                            WalkforwardTrade.closed_at >= since,
+                            WalkforwardTrade.outcome.not_in(
+                                [
+                                    Outcome.OPEN.value,
+                                    Outcome.PENDING.value,
+                                    Outcome.TRANSFERRED.value,
+                                ]
+                            ),
+                        )
+                        .order_by(WalkforwardTrade.opened_at.desc())
+                        .limit(max(0, limit))
+                    )
+                ).all()
+        except Exception as exc:
+            raise RunStoreError(f"{key} 의 앞선 판 매매를 못 읽었다: {exc}") from exc
+        return [
+            (
+                {"run": str(run_key), "budget": None if budget is None else str(budget)},
+                _to_record(trade),
+            )
+            for trade, run_key, budget in reversed(rows)
+        ]
+
     async def save(self, run_id: uuid.UUID, records: Sequence[TradeRecord]) -> None:
         """원장을 통째로 다시 쓴다.
 

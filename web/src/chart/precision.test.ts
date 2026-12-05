@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { axisPrecision } from "./precision";
+import { axisPrecision, minMoveOf } from "./precision";
+
+describe("minMoveOf", () => {
+  it("자릿수마다 정확한 10 의 거듭제곱 — 10 ** -4 · 10 ** -5 의 오차가 없다", () => {
+    expect(minMoveOf(0)).toBe(1);
+    expect(minMoveOf(2)).toBe(0.01);
+    expect(minMoveOf(4)).toBe(0.0001);
+    expect(minMoveOf(5)).toBe(0.00001);
+    expect(minMoveOf(8)).toBe(0.00000001);
+    expect(minMoveOf(10)).toBe(0.0000000001);
+  });
+});
 
 describe("axisPrecision", () => {
   it("큰 값은 지금처럼 소수 한 자리", () => {

@@ -23,6 +23,7 @@ import {
 } from "lightweight-charts";
 import { buildEnabled, type ChartSettings, type Ohlc } from "./indicators";
 import { applyOverlays, computeOverlays, legend, type OverlayHandle } from "./overlays";
+import { minMoveOf } from "./precision";
 import { onThemeChange, palette, wash } from "./theme";
 import { mergeLevels, tradeLevels, tradeMarkers, tradeZones, type TradeMark } from "./trades";
 import { ZonesPrimitive } from "./ZonesPrimitive";
@@ -135,7 +136,7 @@ export function PriceChart({
     if (drawn === null || made === null) return;
     // 축 자릿수는 가격 크기에 맞춘다 — ADA(0.04)를 소수 둘째 자리로 찍으면 손절 0.0476 과 진입 0.0447 이 같은 눈금이 된다.
     const precision = pricePrecision(bars);
-    drawn.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } });
+    drawn.applyOptions({ priceFormat: { type: "price", precision, minMove: minMoveOf(precision) } });
     drawn.setData(bars.map((b) => ({ time: b.time as Time, open: b.open, high: b.high, low: b.low, close: b.close })));
     made.timeScale().fitContent();
   }, [bars, ready]);

@@ -7188,6 +7188,83 @@ async def forecast(key: str, now: bool = False) -> dict[str, Any]:
     return body
 
 
+PRIOR_TRADES_TTL_S = 300.0
+"""옛 판 매매 응답 캐시(초) — 닫힌 판의 매매는 안 바뀌고, 판 교체는 분기 · 규칙 배포 때뿐이다."""
+
+PRIOR_TRADES_MAX = 24
+"""옛 판 매매를 몇 건까지 — 차트 상자 상한(`web/src/Chart.tsx` `MAX_TRADE_ZONES`)과 같다."""
+
+_PRIOR_CACHE: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+
+
+@router.get("/prior_trades/{key}")
+async def prior_trades(key: str, since: str | None = None) -> dict[str, Any]:
+    """같은 종목 · 시장의 **앞선 판들**이 닫은 매매 — 차트가 옛 판 상자로 (T1181 · 표시 전용).
+
+    Args:
+        key: 세션 id.
+        since: 차트 창의 왼쪽 끝(UTC ISO). 이 뒤에 닫힌 것만. 없으면 30 일 전.
+
+    Returns:
+        `{trades: [매매 행 + leg · run · budget], reason?}` — 행 꼴은 `/state` 의 `log` 와 같다.
+        못 읽으면 빈 목록과 까닭(규칙 #8 — 차트만 비고 화면은 산다).
+
+    Note:
+        🔴 종목 교체(다리 묶음 변경)는 판을 거두고 새로 띄운다 — 매매는 옛 판 원장에 남아 새 판
+        화면 차트에 상자가 하나도 없었다(사용자 2026-12-04 "진입점들이 박스로 표기돼야 하는 거
+        아니냐"). 화면은 판을 열 때 · 창 왼쪽 날이 바뀔 때만 부른다(폴링 안 함) · 서버도
+        `PRIOR_TRADES_TTL_S` 동안 같은 답을 돌려준다.
+    """
+    live = _live(key)
+    try:
+        start = (
+            datetime.fromisoformat(since).astimezone(UTC)
+            if since
+            else datetime.now(UTC) - timedelta(days=30)
+        )
+    except ValueError as exc:
+        raise HTTPException(400, f"since 를 못 읽었다: {since}") from exc
+    # 같은 날 안의 창 이동은 한 답으로 — 날 단위로 내려 캐시 열쇠를 줄인다(더 이르게 → 더 담김).
+    start = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    cache_key = (key, start.isoformat())
+    now_m = time.monotonic()
+    hit = _PRIOR_CACHE.get(cache_key)
+    if hit is not None and now_m - hit[0] < PRIOR_TRADES_TTL_S:
+        return hit[1]
+    if _store is None:
+        return {"trades": [], "reason": "판 저장소가 없다"}
+    try:
+        found = await _store.prior_closed_trades(key, since=start, limit=PRIOR_TRADES_MAX)
+    except RunStoreError as exc:
+        _logger.warning("prior_trades_unreadable", payload={"key": key, "error": str(exc)[:200]})
+        return {"trades": [], "reason": "옛 판 매매를 못 읽었다"}
+    session = live.session
+    names = leg_names()
+    rows: list[dict[str, Any]] = []
+    for meta, item in found:
+        pid = item.playbook.split("@")[0]
+        label = leg_label(session, item.playbook)
+        rows.append(
+            {
+                **(_record(item) or {}),
+                # 지금 판에 없는 다리(교체로 빠진 다리)는 다른 판의 이름으로 — 없으면 id.
+                "leg": names.get(pid, label) if label == pid else label,
+                "run": meta["run"],
+                "budget": meta["budget"],
+            }
+        )
+    body: dict[str, Any] = {"trades": rows}
+    _PRIOR_CACHE[cache_key] = (now_m, body)
+    # 판이 사라졌거나 시한이 지난 열쇠는 버린다 — 보고 있는 판 수만큼만 남는다.
+    for old in [
+        k
+        for k, (at, _) in _PRIOR_CACHE.items()
+        if k[0] not in SESSIONS or now_m - at >= PRIOR_TRADES_TTL_S
+    ]:
+        _PRIOR_CACHE.pop(old, None)
+    return body
+
+
 @router.post("/step/{key}")
 async def step(key: str, bars: int = 1, frame: str | None = None) -> dict[str, Any]:
     """봉을 앞으로 민다.

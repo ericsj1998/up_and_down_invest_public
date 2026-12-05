@@ -462,7 +462,14 @@ async def market() -> dict[str, Any]:
     except Exception as exc:
         failures.append({"key": "macro", "reason": str(exc)[:160]})
     sessions = [r._session for r in LIVE_RUNNERS.values()]  # pyright: ignore[reportPrivateUsage]
-    gates = [g.as_json() for g in gate_rows(sessions, now)]
+    # 기동 뒤 한 번도 안 건 판 — 문 값은 판정 걸음 안에서 넣으므로 그 전에는 비어 있다
+    # (읽으려다 못 읽은 `모름` 과 가른다).
+    unread = [
+        r._session  # pyright: ignore[reportPrivateUsage]
+        for r in LIVE_RUNNERS.values()
+        if not r.steps
+    ]
+    gates = [g.as_json() for g in gate_rows(sessions, now, unread)]
     nas = engines.get("NAS100_USDT")
     threshold = None
     status: dict[str, Any] | None = None

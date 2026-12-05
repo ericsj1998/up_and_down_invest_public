@@ -8,6 +8,11 @@
 경로다. 대신 그 종목은 진입 범위(`entry_legs`)만 좁히고 — 빠진 다리는 청산만, 남은 다리는 계속 —
 세트 변경은 **평평해진 뒤** 다음 점검에서 한다. 대가: 그 사이 새로 붙은 다리의 진입은 그 종목에서
 늦어진다(계좌 재현에서 건수를 잰다).
+
+평평한 종목도 거두고 다시 띄우기까지 시간이 걸린다(봉 마감 앞뒤 쉬는 분 · 한 점검의 묶음 크기).
+그동안 옛 판은 **남는 다리**(지금 세트 ∩ 새 목록)의 진입을 계속 받는다 — 규칙이 그대로인 다리를
+막을 까닭이 없고, 연구 · 재현에는 이 공백이 없다(T1178 · 사용자 2026-12-04). 그 사이 진입이 끼면
+그 종목은 보유 종목과 같은 길(`narrow`)로 가고 세트 변경은 청산 뒤로 밀린다.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ KEEP = "keep"
 NARROW = "narrow"
 """포지션이 있어 세트는 그대로 · 진입 범위 = 새 목록 ∩ 지금 세트(빠진 다리는 청산만)."""
 RESPAWN = "respawn"
-"""평평함 · 세트가 바뀜 → 거두고 새 세트로 띄움."""
+"""평평함 · 세트가 바뀜 → 거두고 새 세트로 띄움. 거두기 전까지는 남는 다리(`hold_legs`)만 듦."""
 SPAWN = "spawn"
 """새 종목 → 띄움."""
 DROP = "drop"
@@ -42,17 +47,34 @@ class MemberAction:
         action: `keep` · `narrow` · `respawn` · `spawn` · `drop` · `wind_down`.
         legs: 띄울 · 남길 세트(다리 id 정렬). `drop` 이면 빈 튜플.
         entry_legs: 신규 진입을 허용할 다리(정렬). 세트의 부분집합이다.
+        hold_legs: `respawn` 만 — 옛 판을 거두기 **전까지** 그 판에서 신규 진입을 허용할 다리
+            (지금 세트 ∩ 새 목록 · 정렬). 다른 할 일은 빈 튜플.
     """
 
     symbol: str
     action: str
     legs: tuple[str, ...]
     entry_legs: tuple[str, ...]
+    hold_legs: tuple[str, ...] = ()
 
 
 def desired_legs(snapshot_legs: Mapping[str, tuple[str, ...]], symbol: str) -> tuple[str, ...]:
     """스냅샷에서 그 종목을 가진 다리들(정렬)."""
     return tuple(sorted(leg for leg, syms in snapshot_legs.items() if symbol in syms))
+
+
+def staying_legs(want: tuple[str, ...], now: tuple[str, ...]) -> tuple[str, ...]:
+    """지금 세트에도 새 목록에도 있는 다리(`want` 순서) — 세트가 바뀌어도 규칙이 그대로인 것.
+
+    Args:
+        want: 새 목록의 다리들(정렬).
+        now: 지금 세션 세트(정렬).
+
+    Returns:
+        둘 다에 있는 다리. 보유 종목의 `narrow` 와 거두기를 기다리는 평평한 종목(`respawn` 의
+        `hold_legs`)이 같은 식을 쓴다 — 빠지는 다리는 새로 안 들고, 새로 붙는 다리는 새 판이 뜬 뒤.
+    """
+    return tuple(x for x in want if x in now)
 
 
 def plan_rotation(
@@ -85,9 +107,10 @@ def plan_rotation(
         elif want == now:
             out.append(MemberAction(sym, KEEP, now, want))
         elif held:
-            out.append(MemberAction(sym, NARROW, now, tuple(x for x in want if x in now)))
+            out.append(MemberAction(sym, NARROW, now, staying_legs(want, now)))
         else:
-            out.append(MemberAction(sym, RESPAWN, want, want))
+            # 거두고 다시 띄우기까지(쉬는 분 · 묶음 대기) 옛 판은 남는 다리의 진입을 계속 받는다.
+            out.append(MemberAction(sym, RESPAWN, want, want, staying_legs(want, now)))
     return tuple(out)
 
 

@@ -91,7 +91,31 @@ class TestLegSummary:
             timeframe="4h",
             slots=6,
         )
-        assert leg_summary((leg,), [])[0]["name"] == "x_v"
+        got = leg_summary((leg,), [])[0]
+        assert got["name"] == "x_v"
+        assert got["entry_off"] is False
+
+    def test_entry_off_leg_is_flagged(self) -> None:
+        """2026-12-05 — 선언이 신규 진입을 끈 다리를 화면이 알 수 있게 싣는다."""
+        books = load_playbooks()
+        off = next((b for b in books if b.entry_off), None)
+        on = next((b for b in books if not b.entry_off), None)
+        if off is None or on is None:
+            pytest.skip("선언에 신규 진입을 끈 다리가 없다")
+        legs = tuple(
+            FundLeg(
+                playbook=b.playbook_id,
+                attribution=f"{b.playbook_id}@0.1.0",
+                symbols=("BTC_USDT",),
+                leverage=Decimal(4),
+                exposure=Decimal(1),
+                timeframe="4h",
+                slots=6,
+            )
+            for b in (off, on)
+        )
+        got = leg_summary(legs, books)
+        assert [g["entry_off"] for g in got] == [True, False]
 
 
 class TestLegPnl:

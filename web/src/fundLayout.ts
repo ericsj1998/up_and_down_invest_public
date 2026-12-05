@@ -22,6 +22,8 @@ export type FundLegInfo = {
   slots: number;
   exposure: string;
   isolated: boolean;
+  /** 선언이 신규 진입만 끈 다리 — 서버 `leg_summary`. 옛 서버면 없다. */
+  entry_off?: boolean;
   /** 다리 손익(실현 + 미실현 · USDT)과 펀드 대비 % — 서버 `leg_pnl`. 옛 서버면 없다. */
   pnl?: string;
   pct?: string;

@@ -24,7 +24,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { ForecastTrade } from "./api";
 import { ForecastPrimitive, forecastShapes, futureBars } from "./chart/forecast";
-import { axisPrecision } from "./chart/precision";
+import { axisPrecision, minMoveOf } from "./chart/precision";
 import type { TradeMark } from "./chart/trades";
 import {
   boxesOf,
@@ -67,6 +67,7 @@ import {
 } from "./adx";
 import { mayPaint, mayReplant } from "./paint";
 import { frameSeconds } from "./ui";
+import { kstCrosshair, kstTick } from "./chart/kstAxis";
 import { buildEnabled, useChartSettings, type Ohlc } from "./chart/indicators";
 import {
   applyOverlays,
@@ -424,6 +425,13 @@ export function Chart({
   follows.current = follow !== false;
   /** 우리가 스스로 옮기는 중인가 — 되먹임 고리를 끊는다. */
   const pinning = useRef(false);
+  /**
+   * 보고 있는 축 — 시간축 글자(KST)가 일봉 이상인지 · 초 봉인지 가를 때 읽는다.
+   *
+   * `useRef` 인 이유는 `follows` 와 같다: 서식 함수는 판을 지을 때 한 번 만들어진다.
+   */
+  const frameName = useRef(frame.timeframe);
+  frameName.current = frame.timeframe;
 
   // ── 판 만들기 (한 번) ────────────────────────────────────────────────
   useEffect(() => {
@@ -442,9 +450,19 @@ export function Chart({
         vertLines: { color: tone("--stone-border", "#e8e6e5") },
         horzLines: { color: tone("--stone-border", "#e8e6e5") },
       },
+      // 🔴 **시간축은 한국시로 적는다** (절대 규칙 #7 — 저장 UTC · 표시 KST). 라이브러리 기본은 UTC 라
+      //    03:30 KST 진입이 "18:00" 자리에 보였다(사용자 2026-12-05). 봉 시각은 UTC 그대로 두고
+      //    글자만 바꾼다 — 눈금 자리(굵은 날 눈금 = UTC 자정)는 못 옮긴다(`chart/kstAxis.ts`).
+      localization: {
+        timeFormatter: (time: Time) => kstCrosshair(time, frameName.current === "10s"),
+      },
       timeScale: {
         timeVisible: true,
         secondsVisible: frame.timeframe === "10s",
+        tickMarkFormatter: (time: Time, type: number, locale: string) =>
+          kstTick(time, type, locale, frameSeconds(frameName.current)),
+        // 날 눈금이 `15일 09:00` 꼴(9 자)이 될 수 있다 — 기본 8 자로는 눈금끼리 붙는다.
+        tickMarkMaxCharacterLength: 10,
         // 🔴 **봉을 굵게 시작한다** (사용자 신고 2026-08-30: *"몸통으로만 찍히고 있다"*).
         //
         //    서버는 800봉을 준다. 기본 폭(6px)이면 화면에 200봉이 들어가고, 그보다
@@ -622,7 +640,7 @@ export function Chart({
     const digits = axisPrecision(lastClose === undefined ? undefined : Number(lastClose));
     if (axisDigits.current !== digits) {
       series.current.applyOptions({
-        priceFormat: { type: "price", precision: digits, minMove: 10 ** -digits },
+        priceFormat: { type: "price", precision: digits, minMove: minMoveOf(digits) },
       });
       axisDigits.current = digits;
     }

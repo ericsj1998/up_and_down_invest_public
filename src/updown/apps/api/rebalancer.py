@@ -2703,8 +2703,10 @@ def leg_summary(legs: Sequence[FundLeg], books: Sequence[Playbook]) -> list[dict
         books: 매매법 선언들 — 짧은 이름(`short_label`)을 찾는다.
 
     Returns:
-        `[{playbook, name, symbols, slots, exposure, isolated}]`. 이름은 `short_label` → `label` →
-        매매법 id 순으로 있는 것. 다리 없는 펀드는 빈 목록(화면이 한 묶음으로 그린다).
+        `[{playbook, name, symbols, slots, exposure, isolated, entry_off}]`. 이름은
+        `short_label` → `label` → 매매법 id 순으로 있는 것. 다리 없는 펀드는 빈 목록(화면이
+        한 묶음으로 그린다). `entry_off` 는 선언이 신규 진입만 끈 다리(열린 포지션은 청산까지
+        관리) — 화면이 칩에 표시한다(2026-12-05 · 끈 다리가 살아 있는 것으로 보였다).
 
     Note:
         사용자 2026-09-27: *"각 매매법마다로 그루핑되어야 할 것 같고"* — 묶음 규칙(어느 다리들이 그
@@ -2723,6 +2725,7 @@ def leg_summary(legs: Sequence[FundLeg], books: Sequence[Playbook]) -> list[dict
                 "slots": leg.slots,
                 "exposure": str(leg.exposure),
                 "isolated": leg.isolated,
+                "entry_off": bool(book is not None and book.entry_off),
             }
         )
     return out
@@ -5684,11 +5687,16 @@ async def _universe_step(fund: Fund, now: datetime, cfg: RotationConfig) -> dict
             },
         )
         fund.universe_quarter = quarter
-    # ① 진입 범위 — 즉시(거둘 것 · 다시 띄울 것도 먼저 0 으로: 거두기 전 새 진입이 끼지 않게)
+    # ① 진입 범위 — 즉시. 거둘 것(목록 밖)은 먼저 0 으로. 다시 띄울 것은 거두는 걸음까지
+    #    **남는 다리**(지금 세트 ∩ 새 목록)만 연다(T1178) — 쉬는 분 · 묶음 대기 동안 규칙이 그대로인
+    #    다리의 진입을 놓치지 않게. 거두기 직전에 0 으로 닫는다(아래 ② — 거두기 전 새 진입이 끼지
+    #    않게 하는 옛 문은 그 자리로 옮겼다).
     for a in actions:
         if a.action in (KEEP, NARROW, WIND_DOWN):
             _set_entry(fund, a.symbol, a.entry_legs)
-        elif a.action in (DROP, RESPAWN) and a.symbol in fund.handles:
+        elif a.action == RESPAWN and a.symbol in fund.handles:
+            _set_entry(fund, a.symbol, a.hold_legs)
+        elif a.action == DROP and a.symbol in fund.handles:
             _set_entry(fund, a.symbol, ())
     # ①-2 분기 중 폐지 공지(D6) — 모든 다리 신규 진입 0 · 보유는 닫는다(리스크 감소 · 쉬는 분에도)
     await _apply_delistings(fund, now, cfg)
@@ -5719,7 +5727,15 @@ async def _universe_step(fund: Fund, now: datetime, cfg: RotationConfig) -> dict
         for a in drops:
             await asyncio.sleep(0)
             handle = fund.handles.get(a.symbol, "")
+            # 🔴 T1178 — 문을 **먼저** 닫고(동기) 그다음 평평한지 본다. 이 둘 사이에는 양보가 없어
+            #    닫은 뒤 · 거두는 동안 새 진입이 끼지 못한다. 이미 끼어 있었으면 문을 되돌리고
+            #    다음 점검으로 넘긴다(그 점검의 계획이 보유 종목의 길로 다시 정한다).
+            was = fund.entry_legs.get(a.symbol)
+            if handle and a.action == RESPAWN:
+                _set_entry(fund, a.symbol, ())
             if handle and _session_busy(handle):
+                if a.action == RESPAWN and was is not None:
+                    _set_entry(fund, a.symbol, was)
                 continue
             fund.handles.pop(a.symbol, None)
             fund.coordinator.release(a.symbol)

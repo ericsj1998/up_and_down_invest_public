@@ -30,6 +30,9 @@ function pctTone(raw: string | null | undefined): string {
 function stateTone(state: string): string {
   if (state === "열림") return "bg-gain-wash text-gain";
   if (state === "쉼") return "bg-loss-wash text-loss";
+  // 기동 뒤 아직 안 읽은 칸 — 보류(모름)와 다르게, 채움 없이 점선 테두리로만 둔다.
+  if (state === "첫 판정 전")
+    return "border border-dashed border-blue-gray-200 text-blue-gray-500 dark:border-gray-700 dark:text-blue-gray-300";
   return "bg-blue-gray-50 text-blue-gray-600 dark:bg-gray-800 dark:text-blue-gray-200";
 }
 

@@ -6,10 +6,110 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { boxesOf, edgesOf, hitTest, openPct, pnlText, tagsOf } from "./tradeBoxes";
+import {
+  boxSpanX,
+  boxesOf,
+  edgesOf,
+  hitTest,
+  openPct,
+  placeX,
+  pnlText,
+  tagsOf,
+  type ScaleLike,
+} from "./tradeBoxes";
 import type { TradeMark } from "./trades";
 
 const STEP = 3600;
+
+/**
+ * 가짜 시간축 — 라이브러리와 같은 규칙: 그 시각의 봉이 없으면 `timeToCoordinate` 는 null,
+ * `timeToIndex(t, true)` 는 마지막 봉보다 뒤면 **마지막 봉**, 아니면 그 시각 이후 첫 봉.
+ */
+function scaleOf(times: number[], first = 100, spacing = 9): ScaleLike {
+  const xOf = (i: number) => first + i * spacing;
+  const nearest = (t: number) => {
+    if (times.length === 0) return null;
+    if (t > times[times.length - 1]!) return times.length - 1;
+    return times.findIndex((at) => at >= t);
+  };
+  return {
+    timeToCoordinate: (t) => {
+      const i = times.indexOf(t as unknown as number);
+      return i < 0 ? null : xOf(i);
+    },
+    timeToIndex: (t, findNearest) => {
+      const i = times.indexOf(t as unknown as number);
+      if (i >= 0) return i;
+      return findNearest ? nearest(t as unknown as number) : null;
+    },
+    logicalToCoordinate: (i) => xOf(i as unknown as number),
+    coordinateToTime: (x) => {
+      const i = Math.round((x - first) / spacing);
+      return (times[i] ?? null) as never;
+    },
+    getVisibleRange: () =>
+      times.length === 0
+        ? null
+        : ({ from: times[0], to: times[times.length - 1] } as never),
+  };
+}
+
+describe("placeX · boxSpanX — 형성 중인 마지막 봉의 매매도 상자가 그려진다 (2026-12-05)", () => {
+  // 봉 셋: 0 · 3600 · 7200(= 형성 중인 마지막 봉) → x 100 · 109 · 118, 봉 폭 9.
+  const scale = scaleOf([0, 3600, 7200]);
+
+  it("봉이 있는 시각은 그 자리 · 붙은 것이 아니다", () => {
+    expect(placeX(scale, 3600, 500)).toEqual({ x: 109, beyond: false });
+  });
+
+  it("🔴 마지막 봉보다 뒤의 시각(다음 봉 시작)은 마지막 봉 자리로 붙고 beyond 다", () => {
+    expect(placeX(scale, 10800, 500)).toEqual({ x: 118, beyond: true });
+  });
+
+  it("첫 봉보다 앞의 시각은 첫 봉 자리 — beyond 가 아니다", () => {
+    expect(placeX(scale, -3600, 500)).toEqual({ x: 100, beyond: false });
+  });
+
+  it("봉이 하나도 없으면 null", () => {
+    expect(placeX(scaleOf([]), 3600, 500)).toBeNull();
+  });
+
+  it("🔴 마지막 봉 안에서 열린 매매 — 좌우가 같은 x 여도 한 봉 폭 상자가 나온다", () => {
+    // 고치기 전: 왼쪽 118 · 오른쪽 118 → `right <= left` 로 상자를 통째로 건너뛰었다.
+    const [box] = boxesOf(mark({ openedTs: 7200 + 1800, closedTs: 7200 + 3500, open: true }), STEP);
+    const from = placeX(scale, box!.from, 500)!;
+    const to = placeX(scale, box!.to, 500)!;
+    expect([from.x, to.x]).toEqual([118, 118]);
+    expect(boxSpanX(from, to, 9)).toEqual([113.5, 122.5]);
+  });
+
+  it("앞 봉에서 열려 마지막 봉까지 온 매매 — 마지막 봉의 오른쪽 가장자리까지", () => {
+    const [box] = boxesOf(mark({ openedTs: 0, closedTs: 7200 + 60, open: true }), STEP);
+    const span = boxSpanX(placeX(scale, box!.from, 500)!, placeX(scale, box!.to, 500)!, 9);
+    expect(span).toEqual([100, 122.5]);
+  });
+
+  it("마지막 봉에서 끝난 **닫힌** 매매도 같다", () => {
+    const [box] = boxesOf(mark({ openedTs: 7200 + 60, closedTs: 7200 + 900 }), STEP);
+    const span = boxSpanX(placeX(scale, box!.from, 500)!, placeX(scale, box!.to, 500)!, 9);
+    expect(span).toEqual([113.5, 122.5]);
+  });
+
+  it("형성 중인 봉이 아직 축에 없어 왼쪽도 붙은 경우 — 마지막 봉을 덮는 한 봉 폭", () => {
+    const [box] = boxesOf(mark({ openedTs: 10800 + 60, closedTs: 10800 + 900, open: true }), STEP);
+    const from = placeX(scale, box!.from, 500)!;
+    const to = placeX(scale, box!.to, 500)!;
+    expect(from.beyond && to.beyond).toBe(true);
+    expect(boxSpanX(from, to, 9)).toEqual([113.5, 122.5]);
+  });
+
+  it("가운데 봉들의 매매는 예전 그대로(봉 가운데 → 다음 봉 가운데) · 폭이 없으면 안 그린다", () => {
+    const [box] = boxesOf(mark({ openedTs: 60, closedTs: 900 }), STEP);
+    const span = boxSpanX(placeX(scale, box!.from, 500)!, placeX(scale, box!.to, 500)!, 9);
+    expect(span).toEqual([100, 109]);
+    expect(boxSpanX({ x: 100, beyond: false }, { x: 100, beyond: false }, 9)).toBeNull();
+  });
+});
 
 const mark = (over: Partial<TradeMark>): TradeMark => ({
   id: "t1",

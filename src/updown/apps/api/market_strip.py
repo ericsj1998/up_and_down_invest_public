@@ -18,6 +18,12 @@ from typing import Any
 OPEN = "열림"
 REST = "쉼"
 UNKNOWN = "모름"
+PENDING = "첫 판정 전"
+"""그 값을 읽는 판이 기동 뒤 아직 한 번도 판정 걸음을 안 걸었다 — 값은 판정 걸음 안에서 넣는다.
+
+읽으려다 못 읽은 `모름`(= 그 다리 새 진입 보류)과 다르다: 판정 때는 값을 먼저 읽고 판정한다.
+"""
+PENDING_NOTE = "재기동 뒤 다음 판정에서 읽음"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,7 +36,8 @@ class GateRow:
         legs: 그 문을 선언한 다리들(선언의 짧은 이름).
         value: 지금 값(사람이 읽는 꼴).
         rule: 문턱(사람이 읽는 꼴).
-        state: `열림` · `쉼` · `모름`(모름 = 그 다리 새 진입 보류 · 규칙 #8-1).
+        state: `열림` · `쉼` · `모름`(모름 = 그 다리 새 진입 보류 · 규칙 #8-1) ·
+            `첫 판정 전`(기동 뒤 아직 안 읽음 — 보류가 아니다).
         note: 덧말.
     """
 
@@ -86,6 +93,22 @@ def _value(holders: Sequence[Any], attr: str) -> Any:
     return next((v for s in holders if (v := getattr(s, attr, None)) is not None), None)
 
 
+def _blank(holders: Sequence[Any], unread: Sequence[Any], note: str = "") -> tuple[str, str]:
+    """값이 없을 때의 (상태, 덧말) — 그 문을 실은 판이 **전부** 아직 안 걸었으면 `첫 판정 전`.
+
+    Args:
+        holders: 그 문을 선언한 다리를 실은 세션들.
+        unread: 기동 뒤 판정 걸음을 한 번도 안 건 세션들(같은 객체).
+        note: `모름` 일 때의 덧말.
+
+    Returns:
+        `(PENDING, PENDING_NOTE)` 또는 `(UNKNOWN, note)`. 한 판이라도 걸었는데 값이 없으면 읽으려다
+        못 읽은 것이다(= 그 다리 새 진입 보류).
+    """
+    waiting = bool(holders) and all(any(s is u for u in unread) for s in holders)
+    return (PENDING, PENDING_NOTE) if waiting else (UNKNOWN, note)
+
+
 def next_release(schedule: Any, now: datetime, kinds: Sequence[str]) -> tuple[str, datetime] | None:
     """`now` 뒤 가장 가까운 발표(종류 · 시각) — 일정이 없으면 None."""
     times: Mapping[str, Sequence[datetime]] = getattr(schedule, "times", {}) or {}
@@ -98,12 +121,15 @@ def next_release(schedule: Any, now: datetime, kinds: Sequence[str]) -> tuple[st
     return best
 
 
-def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
+def gate_rows(sessions: Sequence[Any], now: datetime, unread: Sequence[Any] = ()) -> list[GateRow]:
     """실계좌 판들이 들고 있는 문 값 · 선언 → 화면 줄들(순수 · 선언한 문만).
 
     Args:
         sessions: 도는 실계좌 세션들(`playbooks` · `ref_*` · `market_*` · `release_schedule` 칸).
         now: 지금(UTC).
+        unread: 그 가운데 기동 뒤 판정 걸음을 한 번도 안 건 세션들 — 값이 없는 까닭을 가른다
+            (2026-12-04 · 재기동 4 분 뒤 화면이 전부 `모름` 이었다 · 값은 판정 걸음 안에서 넣는다).
+            비우면 예전처럼 값이 없는 칸은 다 `모름` 이다.
 
     Returns:
         문마다 한 줄(선언한 다리가 없으면 그 문은 빠진다).
@@ -119,7 +145,7 @@ def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
                 legs,
                 _pct(v),
                 f"{_pct(rule.low, 0)} ~ {_pct(rule.high, 0)} 안이면 듦",
-                UNKNOWN if v is None else (OPEN if rule.holds(v) else REST),
+                *(_blank(holders, unread) if v is None else (OPEN if rule.holds(v) else REST, "")),
             )
         )
     rule, legs, holders = _declared(sessions, "entry_ref_surge_cap")
@@ -132,7 +158,7 @@ def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
                 legs,
                 _pct(v),
                 f"{_pct(rule.high)} 넘으면 쉼",
-                UNKNOWN if v is None else (OPEN if rule.holds(v) else REST),
+                *(_blank(holders, unread) if v is None else (OPEN if rule.holds(v) else REST, "")),
             )
         )
     rule, legs, holders = _declared(sessions, "entry_ref_vol_off")
@@ -145,7 +171,7 @@ def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
                 legs,
                 "—" if v is None else f"{v:.2f}%",
                 f"{rule.min_pct}% 이상이면 쉼",
-                UNKNOWN if v is None else (REST if rule.blocks(v) else OPEN),
+                *(_blank(holders, unread) if v is None else (REST if rule.blocks(v) else OPEN, "")),
             )
         )
     rule, legs, holders = _declared(sessions, "entry_ref_vol_rank")
@@ -158,7 +184,7 @@ def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
                 legs,
                 "—" if v is None else f"{v:.0f}",
                 f"{rule.min_rank} 이상이면 쉼",
-                UNKNOWN if v is None else (REST if rule.blocks(v) else OPEN),
+                *(_blank(holders, unread) if v is None else (REST if rule.blocks(v) else OPEN, "")),
             )
         )
     rule, legs, holders = _declared(sessions, "entry_washed")
@@ -167,7 +193,7 @@ def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
         breadth = _value(holders, "market_breadth")
         lag = _value(holders, "market_lag_ret")
         if ref is None or breadth is None or lag is None:
-            state, note = UNKNOWN, ""
+            state, note = _blank(holders, unread)
         elif ref >= 0:
             state, note = OPEN, f"BTC {rule.ref_days} 일 + 라 안 봄"
         else:
@@ -199,7 +225,12 @@ def gate_rows(sessions: Sequence[Any], now: datetime) -> list[GateRow]:
         if schedule is None:
             rows.append(
                 GateRow(
-                    "entry_event_window", "미국 발표", legs, "—", "", UNKNOWN, "일정 모름 = 보류"
+                    "entry_event_window",
+                    "미국 발표",
+                    legs,
+                    "—",
+                    "",
+                    *_blank(holders, unread, "일정 모름 = 보류"),
                 )
             )
         else:

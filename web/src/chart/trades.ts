@@ -46,6 +46,13 @@ export interface TradeMark {
   base?: number | null;
   /** 불타기 한 줄(T308) — `불타기 +3계약 @132.4 · 추가분 -4.25 USDT` · 없으면 null. */
   add?: string | null;
+  /**
+   * **앞선 판의 매매** (T1181) — 종목 교체로 판이 바뀌기 전 같은 종목의 매매.
+   *
+   * 상자는 같은 색으로 옅게 그리고 진입 딱지에 "옛 판" 을 붙인다 — 지금 판 원장 · 표 · 성적에는
+   * 들지 않는 매매라 눈으로 갈려야 한다.
+   */
+  prior?: boolean;
 }
 
 export const REASON_LABEL: Record<string, string> = {

@@ -27,6 +27,7 @@ import {
 import { buildEnabled, type IndicatorSpec, type Ohlc } from "../chart/indicators";
 import { applyOverlays, computeOverlays, legend, type OverlayHandle } from "../chart/overlays";
 import { pricePrecision } from "../chart/PriceChart";
+import { minMoveOf } from "../chart/precision";
 import { onThemeChange, palette, wash } from "../chart/theme";
 import { snap, type TradeMark } from "../chart/trades";
 import { ZonesPrimitive, type Rect } from "../chart/ZonesPrimitive";
@@ -259,7 +260,7 @@ export function GradingChart({
     const made = chart.current;
     if (drawn === null || made === null) return;
     const precision = pricePrecision(bars);
-    drawn.applyOptions({ priceFormat: { type: "price", precision, minMove: 10 ** -precision } });
+    drawn.applyOptions({ priceFormat: { type: "price", precision, minMove: minMoveOf(precision) } });
     drawn.setData(bars.map((b) => ({ time: b.time as Time, open: b.open, high: b.high, low: b.low, close: b.close })));
     if (!fitted.current && bars.length > 0) {
       made.timeScale().fitContent();

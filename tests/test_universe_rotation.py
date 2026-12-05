@@ -56,6 +56,27 @@ def test_narrow_keeps_staying_leg_open_for_entries() -> None:
     assert got.action == NARROW and got.entry_legs == ("macd",)
 
 
+def test_respawn_keeps_the_staying_legs_open_until_the_old_run_is_dropped() -> None:
+    """T1178 — 평평해서 다시 띄울 종목: 거두기 전까지는 지금 세트 ∩ 새 목록만 든다."""
+    running = {"B_USDT": ("macd", "old")}  # 새 목록은 macd + tri
+    got = _by(plan_rotation(SNAP, running, {}))["B_USDT"]
+    assert got.action == RESPAWN
+    assert got.entry_legs == ("macd", "tri")  # 새 판이 뜬 뒤
+    assert got.hold_legs == ("macd",)  # 옛 판을 거두기 전 — 빠지는 old · 새로 붙는 tri 는 아님
+    # 보유 중일 때의 범위와 같은 식이다(같은 종목이 진입으로 보유가 돼도 범위가 안 바뀐다)
+    held = _by(plan_rotation(SNAP, running, {"B_USDT": True}))["B_USDT"]
+    assert held.action == NARROW and held.entry_legs == got.hold_legs
+
+
+def test_respawn_with_no_shared_leg_holds_nothing_and_others_have_no_hold_legs() -> None:
+    running = {"A_USDT": ("macd",), "B_USDT": ("macd", "tri"), "X_USDT": ("tri",)}
+    got = _by(plan_rotation(SNAP, running, {}))
+    assert got["A_USDT"].action == RESPAWN and got["A_USDT"].hold_legs == ()
+    assert got["B_USDT"].action == KEEP and got["B_USDT"].hold_legs == ()
+    assert got["X_USDT"].action == DROP and got["X_USDT"].hold_legs == ()
+    assert got["C_USDT"].action == SPAWN and got["C_USDT"].hold_legs == ()
+
+
 def test_plan_is_deterministic_and_rerun_converges() -> None:
     running = {"A_USDT": ("macd",), "X_USDT": ("tri",)}
     first = plan_rotation(SNAP, running, {"A_USDT": True})

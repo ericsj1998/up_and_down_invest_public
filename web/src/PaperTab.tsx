@@ -9,7 +9,16 @@
  */
 
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { dropSession, forecast as askForecast, probe as runProbe, type Forecast, type Probe } from "./api";
+import {
+  dropSession,
+  forecast as askForecast,
+  priorTrades as askPriorTrades,
+  probe as runProbe,
+  type Forecast,
+  type PriorTrade,
+  type Probe,
+} from "./api";
+import { chartTrades, priorMarks } from "./chart/priorTrades";
 import { ForecastNotes } from "./ForecastNotes";
 import { Live } from "./Live";
 import { Chart, type MarkTone } from "./Chart";
@@ -177,6 +186,28 @@ export function PaperTab({ run, home, named }: Props) {
       alive = false;
     };
   }, [sessionId, openIds]);
+  // ⭐ T1181 — 같은 종목 **앞선 판**의 끝난 매매(종목 교체 전 기록). 판을 열 때 · 차트 창의 왼쪽 날이
+  //    바뀔 때(축을 바꿈 · 날이 넘어감)만 부른다 — 폴링하지 않는다(서버도 5 분 같은 답).
+  const [prior, setPrior] = useState<PriorTrade[]>([]);
+  const windowDay = first?.candles?.[0]?.ts?.slice(0, 10);
+  useEffect(() => {
+    if (!sessionId) {
+      setPrior([]);
+      return;
+    }
+    let alive = true;
+    askPriorTrades(sessionId, windowDay ? `${windowDay}T00:00:00+00:00` : undefined)
+      .then((got) => {
+        if (alive) setPrior(got.trades ?? []);
+      })
+      .catch(() => {
+        // 차트만 옛 상자가 빈다 — 화면은 산다(서버가 까닭을 로그에 남긴다).
+        if (alive) setPrior([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, windowDay]);
   const forecastNow = () => {
     if (!sessionId) return;
     setFcBusy(true);
@@ -386,6 +417,22 @@ export function PaperTab({ run, home, named }: Props) {
     health?.run?.margin_budget,
     health?.exchange?.position,
   ]);
+
+  // ⭐ T1181 — 차트에는 지금 판 매매 + 앞선 판 매매(옅게 · "옛 판"). 표 · 성적은 지금 판 원장만이다 —
+  //    표의 줄은 이 판의 근거 · 주문 · 몫과 묶여 있고, 위 카드의 건수 · 승률과 갈리면 안 된다.
+  const shownTrades = useMemo(
+    () =>
+      chartTrades(
+        pastTrades,
+        priorMarks(
+          prior,
+          state?.symbol ?? "",
+          new Set((state?.log ?? []).map((row) => row.trade_id)),
+        ),
+      ),
+    [pastTrades, prior, state?.symbol, state?.log],
+  );
+  const priorShown = shownTrades.filter((t) => t.prior === true).length;
 
   // 로직이 도는가 — 셋을 하나로 합쳐 답한다.
   //
@@ -1069,13 +1116,20 @@ export function PaperTab({ run, home, named }: Props) {
             forming={forming}
             marks={marks}
             // ⭐ 끝난 매매를 상자로 — 점만으로는 "어디서 어디까지" 가 안 보인다 (2026-09-21).
-            trades={pastTrades}
+            //    T1181 — 종목 교체 전 앞선 판의 매매도 옅게(딱지 "옛 판").
+            trades={shownTrades}
             focusTradeId={focusTrade}
             // ⭐ T378 — 일봉 채널 · 삼각수렴 매매는 신호 때 탐지기가 본 선을 그대로 긋는다.
             geometry={state?.signal_geometry}
             // ⭐ T820 · T825 — 보유 매매의 청산 띠 · 부채꼴 · 갈래(표시 전용).
             {...(fcShow && fc?.available ? { forecast: fc.trades } : {})}
           />
+          {priorShown > 0 ? (
+            <div className="card-hint" style={{ marginTop: 4 }}>
+              옅은 상자 {priorShown}건 = 옛 판 매매(종목 교체로 판이 바뀌기 전 같은 종목) · 아래 표 · 성적에는
+              안 든다
+            </div>
+          ) : null}
           {fc !== null ? (
             <ForecastNotes
               forecast={fc}

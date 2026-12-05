@@ -169,6 +169,7 @@ export function FundOverview({
           >
             {leg.name} {leg.symbols.length}종 · 자리 {leg.slots}
             {leg.isolated ? " · 브레이크 제외" : ""}
+            {leg.entry_off ? " · 새 진입 끔" : ""}
             {leg.pnl !== undefined ? (
               <LegPnl pnl={leg.pnl} pct={leg.pct} />
             ) : null}

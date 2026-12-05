@@ -48,6 +48,16 @@ function shifted(ms: number): string {
 }
 
 /**
+ * **한국시의 벽시계 값을 UTC 칸에 담은 Date** — `getUTCDate()` · `getUTCHours()` 로 읽으면 KST 다.
+ *
+ * 차트 시간축이 눈금 날짜(일 · 월 · 해)를 KST 로 적을 때 쓴다. 문자열 서식은 `clock` · `whenSec` 가
+ * 이미 하고, 이것은 그 둘이 못 주는 달력 칸만 준다(같은 +9 고정 오프셋 — KST 의 단일 출처).
+ */
+export function kstDate(ms: number): Date {
+  return new Date(ms + KST_MS);
+}
+
+/**
  * 지금 **한국시로 몇 시인가** (0~23).
  *
  * @param at 기준 시각(ms). 없으면 지금.

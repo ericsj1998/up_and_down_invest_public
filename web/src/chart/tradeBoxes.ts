@@ -39,6 +39,8 @@ export type TradeBox = {
   kind: BoxKind;
   /** 아직 안 닫힌 매매 — 테두리를 점선으로 그려 "끝난 것" 과 가른다. */
   open: boolean;
+  /** 앞선 판의 매매(T1181) — 같은 색을 옅게 칠한다. 지금 판 매매면 빠진다. */
+  prior?: true;
 };
 
 export type TradeEdge = {
@@ -48,7 +50,69 @@ export type TradeEdge = {
   tone: "entry" | "gain" | "loss" | "flat";
   /** 상자의 어느 쪽 경계인가 — 글자를 안쪽으로 밀어 잘리지 않게 한다. */
   side: "open" | "close";
+  /** 앞선 판의 매매(T1181) — 줄 · 글자를 옅게. */
+  prior?: true;
 };
+
+/** 시간축에서 이 파일이 쓰는 것만 — 시험이 가짜로 세울 수 있게 좁혀 둔다. */
+export type ScaleLike = {
+  timeToCoordinate(time: Time): number | null;
+  timeToIndex(time: Time, findNearest?: boolean): number | null;
+  logicalToCoordinate(logical: Logical): number | null;
+  coordinateToTime(x: number): Time | null;
+  getVisibleRange(): { from: Time; to: Time } | null;
+};
+
+/** 시각의 x 좌표 — `beyond` 는 그 시각이 **마지막 봉보다 뒤**라 마지막 봉 자리로 붙었다는 뜻. */
+export type PlacedX = { x: number; beyond: boolean };
+
+/**
+ * 시각 → x 좌표. 그 시각의 봉이 없으면 가장 가까운 봉 자리, 화면 밖이면 보이는 범위의 끝.
+ *
+ * 🔴 **마지막 봉보다 뒤의 시각은 마지막 봉 자리로 붙는다**(라이브러리 `timeToIndex(t, true)` 의
+ * 특례). 상자의 오른쪽 끝은 "끝난 봉의 다음 봉 시작" 이라, 형성 중인 마지막 봉에서 열리거나
+ * 끝난 매매는 왼쪽 · 오른쪽 끝이 **같은 x** 가 되어 상자가 통째로 안 그려졌다(사용자 2026-12-05 —
+ * 딱지 · 세로선은 있는데 색칠된 상자가 없음). 그래서 붙은 사실(`beyond`)을 같이 돌려준다.
+ */
+export function placeX(scale: ScaleLike, time: number, width: number): PlacedX | null {
+  const got = scale.timeToCoordinate(time as Time);
+  if (got !== null) return { x: got, beyond: false };
+  const index = scale.timeToIndex(time as Time, true);
+  if (index !== null) {
+    const at = scale.logicalToCoordinate(index as unknown as Logical);
+    if (at !== null) {
+      const near = scale.coordinateToTime(at);
+      return { x: at, beyond: near !== null && time > (near as unknown as number) };
+    }
+  }
+  const visible = scale.getVisibleRange();
+  if (visible === null) return null;
+  if (time < (visible.from as number)) return { x: 0, beyond: false };
+  if (time > (visible.to as number)) return { x: width, beyond: false };
+  return null;
+}
+
+/**
+ * 상자의 가로 구간(왼쪽 · 오른쪽 x) — 못 그리면 null.
+ *
+ * 보통은 봉 가운데에서 다음 봉 가운데까지다. 오른쪽 끝이 마지막 봉 뒤(`beyond`)면 **마지막 봉의
+ * 오른쪽 가장자리**(가운데 + 봉 폭의 반)까지 그리고, 그래도 한 봉 폭이 안 되면(마지막 봉 안에서
+ * 열린 매매) 그 가장자리에서 왼쪽으로 한 봉 폭을 잡는다 — 형성 중인 봉 하나를 덮는 상자다.
+ *
+ * @param spacing 봉 하나의 폭(px · `timeScale().options().barSpacing`).
+ */
+export function boxSpanX(left: PlacedX, right: PlacedX, spacing: number): [number, number] | null {
+  if (!right.beyond) return right.x > left.x ? [left.x, right.x] : null;
+  const wide = Math.max(1, spacing);
+  const edge = right.x + wide / 2;
+  return edge - left.x >= wide ? [left.x, edge] : [edge - wide, edge];
+}
+
+/** 앞선 판 매매를 옅게 칠하는 배수 — 색은 그대로 두고 진하기만 낮춘다(새 색을 만들지 않는다). */
+export const PRIOR_FADE = 0.5;
+
+/** 앞선 판 매매의 진입 딱지 머리. */
+export const PRIOR_LABEL = "옛 판";
 
 /** 호버했을 때 상자 선 **좌측**에 찍을 가격 딱지. */
 export type PriceTag = { price: number; text: string; tone: "entry" | "gain" | "loss" };
@@ -72,6 +136,8 @@ export function boxesOf(trade: TradeMark, step: number): TradeBox[] {
   const from = snap(trade.openedTs, step);
   const to = Math.max(snap(trade.closedTs, step) + step, from + step);
   const open = trade.open === true;
+  // 앞선 판 매매만 표식을 단다 — 지금 판 상자는 예전과 글자 하나 다르지 않다.
+  const prior = trade.prior === true ? { prior: true as const } : {};
   const out: TradeBox[] = [
     {
       id: trade.id,
@@ -81,6 +147,7 @@ export function boxesOf(trade: TradeMark, step: number): TradeBox[] {
       high: Math.max(trade.entry, trade.stop),
       kind: "risk",
       open,
+      ...prior,
     },
   ];
   if (favorable(trade)) {
@@ -92,6 +159,7 @@ export function boxesOf(trade: TradeMark, step: number): TradeBox[] {
       high: Math.max(trade.entry, trade.exit),
       kind: "gain",
       open,
+      ...prior,
     });
   } else if ((trade.exit - trade.stop) * trade.side < 0) {
     out.push({
@@ -102,6 +170,7 @@ export function boxesOf(trade: TradeMark, step: number): TradeBox[] {
       high: Math.max(trade.stop, trade.exit),
       kind: "beyond",
       open,
+      ...prior,
     });
   }
   return out;
@@ -184,13 +253,16 @@ export function edgesOf(trade: TradeMark, step: number): TradeEdge[] {
   const money = pnlText(trade);
   // T320 — 열린 몫은 끝이 같은 자리(지금)라 딱지가 줄지어 선다. 어느 다리 것인지 머리에 적는다.
   const who = trade.open === true && trade.leg ? `${trade.leg} ` : "";
+  // T1181 — 앞선 판 매매는 진입 딱지에 "옛 판" 을 붙인다(표 · 성적에 없는 매매라 갈려야 한다).
+  const prior = trade.prior === true ? { prior: true as const } : {};
   return [
     {
       id: trade.id,
       at: from,
-      label: entryLabel(trade),
+      label: trade.prior === true ? `${PRIOR_LABEL} · ${entryLabel(trade)}` : entryLabel(trade),
       tone: "entry",
       side: "open",
+      ...prior,
     },
     {
       id: trade.id,
@@ -203,6 +275,7 @@ export function edgesOf(trade: TradeMark, step: number): TradeEdge[] {
         (trade.add ? ` · ${trade.add}` : ""),
       tone: done.tone === "gain" ? "gain" : done.tone === "loss" ? "loss" : "flat",
       side: "close",
+      ...prior,
     },
   ];
 }
@@ -355,23 +428,16 @@ export class TradeBoxPrimitive implements ISeriesPrimitive<Time> {
     return this.boxes;
   }
 
-  /** 시각 → x 좌표. 화면 밖이면 보이는 범위의 어느 쪽인지 보고 끝으로 붙인다. */
-  private x(time: number, width: number): number | null {
+  /** 시각 → x 좌표와 "마지막 봉 뒤라 붙었나" (`placeX`). */
+  private place(time: number, width: number): PlacedX | null {
     const chart = this.chart;
     if (chart === null) return null;
-    const scale = chart.timeScale();
-    const got = scale.timeToCoordinate(time as Time);
-    if (got !== null) return got;
-    const index = scale.timeToIndex(time as Time, true);
-    if (index !== null) {
-      const at = scale.logicalToCoordinate(index as unknown as Logical);
-      if (at !== null) return at;
-    }
-    const visible = scale.getVisibleRange();
-    if (visible === null) return null;
-    if (time < (visible.from as number)) return 0;
-    if (time > (visible.to as number)) return width;
-    return null;
+    return placeX(chart.timeScale() as unknown as ScaleLike, time, width);
+  }
+
+  /** 시각 → x 좌표. 화면 밖이면 보이는 범위의 어느 쪽인지 보고 끝으로 붙인다. */
+  private x(time: number, width: number): number | null {
+    return this.place(time, width)?.x ?? null;
   }
 
   private toneColor(tone: TradeEdge["tone"]): string {
@@ -421,7 +487,7 @@ export class TradeBoxPrimitive implements ISeriesPrimitive<Time> {
       context.save();
       context.strokeStyle = this.toneColor(edge.tone);
       context.lineWidth = Math.max(1, (lit ? 2 : 1) * hx);
-      context.globalAlpha = lit ? 1 : 0.55;
+      context.globalAlpha = lit ? 1 : edge.prior ? 0.55 * PRIOR_FADE : 0.55;
       context.beginPath();
       const x = Math.round(at * hx) + 0.5;
       context.moveTo(x, 0);
@@ -439,10 +505,14 @@ export class TradeBoxPrimitive implements ISeriesPrimitive<Time> {
     for (const box of this.boxes) {
       const top = series.priceToCoordinate(box.high);
       const bottom = series.priceToCoordinate(box.low);
-      const left = this.x(box.from, cssWidth);
-      const right = this.x(box.to, cssWidth);
-      if (top === null || bottom === null || left === null || right === null) continue;
-      if (right <= left) continue;
+      const from = this.place(box.from, cssWidth);
+      const to = this.place(box.to, cssWidth);
+      if (top === null || bottom === null || from === null || to === null) continue;
+      // 🔴 형성 중인 마지막 봉에서 열리거나 끝난 매매 — 오른쪽 끝(다음 봉 시작)이 아직 축에 없어
+      //    마지막 봉 자리로 붙는다. 그 봉의 오른쪽 가장자리까지 · 최소 한 봉 폭으로 그린다.
+      const span = boxSpanX(from, to, this.chart?.timeScale().options().barSpacing ?? 0);
+      if (span === null) continue;
+      const [left, right] = span;
       const lit = this.hover === box.id;
       const base = this.colors[TONE_OF[box.kind]];
       const x = left * hx;
@@ -450,7 +520,9 @@ export class TradeBoxPrimitive implements ISeriesPrimitive<Time> {
       const w = Math.max(1, (right - left) * hx);
       const h = Math.max(1, (bottom - top) * vy);
       // 호버하면 진하게 — "지금 어느 매매를 보고 있나" 가 즉시 보여야 한다.
-      context.fillStyle = washed(base, lit ? ALPHA[box.kind] * 2.1 : ALPHA[box.kind]);
+      // 앞선 판 매매(T1181)는 같은 색을 옅게 — 호버하면 지금 판 매매와 같은 진하기로 올라온다.
+      const alpha = box.prior ? ALPHA[box.kind] * PRIOR_FADE : ALPHA[box.kind];
+      context.fillStyle = washed(base, lit ? ALPHA[box.kind] * 2.1 : alpha);
       context.fillRect(x, y, w, h);
       if (lit || box.open) {
         context.save();
@@ -486,7 +558,7 @@ export class TradeBoxPrimitive implements ISeriesPrimitive<Time> {
       context.save();
       context.strokeStyle = color;
       context.lineWidth = Math.max(1, (lit ? 2 : 1) * hx);
-      context.globalAlpha = lit ? 1 : 0.55;
+      context.globalAlpha = lit ? 1 : edge.prior ? 0.55 * PRIOR_FADE : 0.55;
       context.beginPath();
       context.moveTo(x, 0);
       context.lineTo(x, bitmapSize.height);
@@ -501,7 +573,7 @@ export class TradeBoxPrimitive implements ISeriesPrimitive<Time> {
       let textY = 6 * vy;
       while (placed.some((r) => r.y === textY && x0 < r.x1 && x1 > r.x0)) textY += fontPx + pad * 1.5;
       placed.push({ x0, x1, y: textY });
-      context.globalAlpha = lit ? 1 : 0.8;
+      context.globalAlpha = lit ? 1 : edge.prior ? 0.8 * PRIOR_FADE + 0.2 : 0.8;
       context.fillStyle = washed(this.colors.paper, 0.82);
       context.fillRect(textX - pad / 2, textY - pad / 2, width + pad, fontPx + pad);
       context.fillStyle = color;
