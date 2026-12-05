@@ -53,13 +53,15 @@ class _Runner:
         await asyncio.sleep(self._delay)
         self.walked += 1
 
-    async def _rank_turn(self, *, early: bool, sub_at: object) -> None:
-        """T1162 ⑥ 줄 — 이 껍데기에는 같은 봉 차례 선언이 없다(줄에 안 선다)."""
+    def _rank_announce(self, *, early: bool, sub_at: object) -> None:
+        """T1162 ⑥ 줄 — 이 껍데기에는 같은 봉 차례 선언이 없다(줄에 "온다" 고 안 알린다 · T1199)."""
         del early, sub_at
 
     _rank_release = None
+    _rank_plan = None
     _one_step = LiveRunner._one_step  # pyright: ignore[reportPrivateUsage]
     _end_rank_turn = LiveRunner._end_rank_turn  # pyright: ignore[reportPrivateUsage]
+    _drop_rank_plan = LiveRunner._drop_rank_plan  # pyright: ignore[reportPrivateUsage]
 
 
 class TestTwoLoopsCannotOverlap:

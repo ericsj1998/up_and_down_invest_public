@@ -210,6 +210,41 @@ def partial_fills(rows: list[dict[str, str]], since: float) -> tuple[dict[str, i
     return counts, latest
 
 
+def stop_fired_within(rows: list[dict[str, str]], *, now: float, seconds: float) -> frozenset[str]:
+    """거래소 조건부(손절)가 **방금** 발동해 체결된 종목들 (T1199).
+
+    Args:
+        rows: 거래소 체결 이력(`partial_fills` 와 같은 줄 — `symbol` 또는 `contract` · `text` ·
+            `finish_time`).
+        now: 지금(epoch 초 · 거래소 `finish_time` 과 같은 눈금).
+        seconds: "방금" 의 길이(초).
+
+    Returns:
+        이름이 `ao-`(조건부가 발동해 거래소가 만든 주문)이고 `seconds` 안에 끝난 줄이 있는 종목들.
+
+    Note:
+        🔴 실측(2026-11-28 ~ 12-05 실계좌): 유령 원장 발견 다섯 건이 **모두** 거래소 손절 체결
+        1.5 ~ 20 초 뒤였고, 러너는 13 ~ 53 초 뒤에 그 몫을 원장에서 닫았다(30 초 점검 · 이름 없는
+        0 은 20 초 더 봄). 거짓 유령이 그 종목의 새 진입을 다음 대조(2 분)까지 막았다. 거래소가 방금
+        닫은 것은 원장이 거짓말하는 것이 아니라 **반영 중**이다 — 부르는 쪽이 유예(`FLIGHT_GRACE_S`)
+        안에서만 봐준다. 시각을 못 읽는 줄은 세지 않는다(모르는 것으로 봐주지 않는다).
+    """
+    out: set[str] = set()
+    for row in rows:
+        if not str(row.get("text", "")).startswith("ao-"):
+            continue
+        try:
+            when = float(row.get("finish_time") or 0)
+        except (TypeError, ValueError):
+            continue
+        if when <= 0 or not 0 <= now - when <= seconds:
+            continue
+        symbol = str(row.get("symbol") or row.get("contract") or "")
+        if symbol:
+            out.add(symbol)
+    return frozenset(out)
+
+
 def compare(snapshots: list[Snapshot]) -> list[Finding]:
     """스냅샷들을 훑어 갈린 것만 골라낸다 — **순수 함수**다 (I/O 없음).
 

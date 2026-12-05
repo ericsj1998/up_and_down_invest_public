@@ -6,6 +6,9 @@
 한 판씩 걷는다.
 
 - 판마다 자기 자격을 걸음마다 적는다(`set_member`) — 기다릴 판 수가 거기서 나온다.
+- 판은 걸음을 시작할 때 "이 봉에 온다" 고 알리고(`announce`), 봉 받기 · 값 주입 같은 **준비를 줄
+  밖에서** 마친 뒤 판정 바로 앞에서 줄에 선다(`take_turn`). 알린 판은 준비가 `wait_s` 보다 길어도
+  `ANNOUNCED_WAIT_S` 까지 기다려 준다 — 준비를 못 마치고 걸음을 접으면 알림을 거둔다(`withdraw`).
 - 늦게 온 판(줄이 이미 시작된 뒤)은 맨 뒤에 붙는다.
 - 앞 판이 끝나기를 `wait_s` 넘게 기다리지 않는다 — 한 판이 멈춰도 다른 판의 진입을 막지 않는다
   (그때는 도착 차례로 돌아간다 · 흔적은 `stats`).
@@ -30,6 +33,16 @@ _KEEP_BATCHES = 64
 MEMBER_FRESH_S = 3 * 3600.0
 """자격을 이만큼 안 고친 판은 기다릴 판 수에서 뺀다 — 죽은 판(내려간 · 멈춘 판)이 줄을 안 붙잡게.
 1H 판은 걸음마다(한 시간) 고친다. 시계는 이벤트 루프 시각(재현의 가상 시계와 같은 눈금)."""
+ANNOUNCED_WAIT_S = 30.0
+"""걸음을 시작했다고 알린 판(`announce`)이 준비를 마치고 줄에 오기를 기다리는 상한(초 · 줄이 처음
+생긴 때부터).
+
+값의 근거(실측 · 2026-12-04 ~ 05 실서버 `live_rank_turn_held` 49 줄 280 걸음): 판정 앞
+준비(봉 받기 · 값 주입)는 가운데 0.03 초 · 90 분위 3.2 초 · 99 분위 16.9 초 · 최대 24.1 초였고 긴
+것은 모두 4H 마감 걸음(판 사십여 개가 같은 순간 거래소에 봉을 묻는다)이었다. 최대보다 넉넉하고
+1H 봉 안에서 진입을 반 분 넘게 늦추지 않는 값으로 잡았다. 알리지 않은 판(죽은 판 · 이 봉에 안
+걷는 판)은 예전처럼 `wait_s` 만 기다린다 — 이 상한은 **살아서 준비 중인 판**에만 쓴다.
+집행 시한이지 매매 값이 아니다."""
 
 
 @dataclass
@@ -40,6 +53,8 @@ class _Batch:
     scores: dict[str, Decimal | None] = field(default_factory=dict[str, Decimal | None])
     order: list[str] | None = None
     done: set[str] = field(default_factory=set[str])
+    coming: set[str] = field(default_factory=set[str])
+    """걸음을 시작했다고 알렸지만 아직 줄에 안 선 판(`announce` · `withdraw`)."""
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
 
 
@@ -47,6 +62,54 @@ _MEMBERS: dict[str, dict[str, tuple[bool, float]]] = {}
 _BATCHES: dict[str, dict[str, _Batch]] = {}
 stats: dict[str, int] = {"turns": 0, "waited_out": 0, "late": 0, "ahead_timeout": 0}
 """깔때기 — 줄이 몇 번 섰나 · 기다림이 끝까지 갔나 · 늦게 온 판 · 앞 판을 못 기다림(§1-0s)."""
+
+
+def announce(
+    account: str, key: str, symbol: str, *, clock: Callable[[], float] | None = None
+) -> None:
+    """이 봉의 줄에 **곧 온다** 고 알린다 — 걸음을 시작할 때(준비 앞에서) 부른다.
+
+    Args:
+        account: 계좌 이름.
+        key: 봉 열쇠(`take_turn` 과 같은 값).
+        symbol: 판 종목.
+        clock: 단조 시계 — 없으면 이벤트 루프 시각(`take_turn` 과 같은 눈금).
+
+    Note:
+        🔴 T1199(2026-12-05 실서버) — 줄을 준비(봉 받기 · 값 주입) **앞에서** 서던 때는 첫 차례 판이
+        준비에 16 ~ 24 초를 쓰는 동안 차례를 쥐어, 뒤 판들이 `wait_s`(8 초) 뒤 도착 차례로 걸었다
+        (4H 마감 걸음 49 줄 가운데 8 줄). 이제 판은 준비를 줄 밖에서 하고 판정 바로 앞에서 줄에
+        서는데, 그러면 준비가 긴 판이 늦게 와 줄에서 빠질 수 있다 — 그래서 "온다" 를 먼저 알려
+        두면 줄이 그 판을 `ANNOUNCED_WAIT_S` 까지 기다린다.
+    """
+    batch = _batch(account, key, (clock or _now)())
+    if batch.order is None:
+        batch.coming.add(symbol)
+
+
+def withdraw(account: str, key: str, symbol: str) -> None:
+    """알림을 거둔다 — 준비를 마치지 못하고 걸음을 접은 판(판정 미룸 · 예외).
+
+    Args:
+        account: 계좌 이름.
+        key: 봉 열쇠.
+        symbol: 판 종목.
+
+    Note:
+        거두지 않으면 줄이 오지 않을 판을 `ANNOUNCED_WAIT_S` 까지 기다린다. 기다리는 판들을 깨운다
+        (`release` 와 같은 길 · 돌고 있는 루프가 없으면 깨울 판도 없다).
+    """
+    batch = _BATCHES.get(account, {}).get(key)
+    if batch is None or symbol not in batch.coming:
+        return
+    batch.coming.discard(symbol)
+
+    async def _wake() -> None:
+        async with batch.cond:
+            batch.cond.notify_all()
+
+    with contextlib.suppress(RuntimeError):
+        asyncio.get_running_loop().create_task(_wake())
 
 
 def set_member(account: str, symbol: str, eligible: bool, *, at: float | None = None) -> None:
@@ -138,9 +201,12 @@ async def take_turn(
             stats["late"] += 1
             batch.order.append(symbol)
         batch.scores[symbol] = score
+        batch.coming.discard(symbol)
         batch.cond.notify_all()
-    # ① 다 모이기를 기다린다(또는 줄이 이미 섰다)
+    # ① 다 모이기를 기다린다(또는 줄이 이미 섰다). 알린 판(`announce`)이 아직 준비 중이면
+    #    `ANNOUNCED_WAIT_S` 까지, 아니면 `wait_s` 까지(T1199).
     deadline = batch.created + wait_s
+    cap = batch.created + max(wait_s, ANNOUNCED_WAIT_S)
     async with batch.cond:
         while batch.order is None:
             if len(batch.scores) >= max(1, expected(account, at=clock())):
@@ -148,7 +214,7 @@ async def take_turn(
                 stats["turns"] += 1
                 batch.cond.notify_all()
                 break
-            left = deadline - clock()
+            left = (cap if batch.coming else deadline) - clock()
             if left <= 0:
                 batch.order = rank_order(batch.scores)
                 stats["turns"] += 1

@@ -169,3 +169,103 @@ def test_just_now_ends(monkeypatch: pytest.MonkeyPatch) -> None:
     assert ordered_within("GATE", 30.0) == frozenset({"SOL_USDT"})
     assert ordered_within("BINANCE", 30.0) == frozenset()
     forget_marks()
+
+
+# ── T1199 — 거래소 손절이 방금 닫은 종목의 "원장 보유 · 거래소 0" 은 반영 중이다 ─────────────────
+#   실측(2026-11-28 ~ 12-05 실계좌): 유령 원장 다섯 건 모두 거래소 손절(`ao-`) 체결 1.5 ~ 20 초
+#   뒤였고 러너는 13 ~ 53 초 뒤 그 몫을 원장에서 닫았다. 거짓 유령이 그 종목 새 진입을 2 분 막았다.
+GHOST_KEY = KEY
+
+
+@pytest.fixture
+def ghost(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """원장은 보유 중 · 거래소는 비었다(손절이 방금 발동) — 이력 줄은 `history` 로 바꿔 끼운다."""
+    made = Board()
+    made.session.positions = ["몫 하나"]
+    state: dict[str, Any] = {"history": []}
+
+    async def facts(market: str) -> Any:
+        del market
+        return {"history": state["history"]}, {"HYPE_USDT"}, {}, {}
+
+    def nothing(at: datetime) -> None:
+        del at
+
+    def no_engines(market: str) -> dict[str, object]:
+        del market
+        return {}
+
+    clear: frozenset[str] = frozenset()
+    monkeypatch.setattr(mod, "_venue_snapshot", facts)
+    monkeypatch.setattr(mod, "_live_markets", lambda: ("GATE",))
+    monkeypatch.setattr(mod, "_save_reconcile", nothing)
+    monkeypatch.setattr(mod, "LIVE_RUNNERS", {"h": made})
+    monkeypatch.setattr(mod, "SESSIONS", {"h": made})
+    monkeypatch.setattr(mod.leg_engines, "running_on", no_engines)
+    monkeypatch.setattr(mod.RECON, "blocked", clear)
+    monkeypatch.setattr(mod, "_FLIGHT_SINCE", {})
+    forget_marks()
+    return made, state
+
+
+def _fill(text: str, ago: float) -> dict[str, str]:
+    import time
+
+    return {
+        "symbol": "HYPE_USDT",
+        "text": text,
+        "finish_time": str(time.time() - ago),
+        "size": "-12",
+        "left": "0",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_stop_that_just_fired_is_in_flight_not_a_ghost(ghost: Any) -> None:
+    from updown.orchestration.reconcile import GHOST
+
+    board_, state = ghost
+    assert [item.code for item in await mod.reconcile_once()] == [GHOST]  # 이력 없음 = 진짜 유령
+    mod.RECON.blocked = frozenset()  # 다음 판정을 새로 본다
+    mod._FLIGHT_SINCE.clear()  # pyright: ignore[reportPrivateUsage]
+    state["history"] = [_fill("ao-2128942488843452416", 1.4)]  # 12-04 DOGE 꼴: 1.4 초 전 발동
+    found = await mod.reconcile_once()
+    assert [item.code for item in found] == [IN_FLIGHT]
+    assert mod.RECON.blocked == frozenset() and board_.session.reconciled is True
+
+
+@pytest.mark.asyncio
+async def test_an_old_stop_fill_or_our_own_order_does_not_excuse_a_ghost(ghost: Any) -> None:
+    from updown.orchestration.reconcile import GHOST
+
+    _board, state = ghost
+    state["history"] = [_fill("ao-1", 2 * mod.FLIGHT_GRACE_S), _fill("t-abc-123-cl-0", 1.0)]
+    assert [item.code for item in await mod.reconcile_once()] == [GHOST]
+    assert mod.RECON.blocked == frozenset({GHOST_KEY})
+
+
+@pytest.mark.asyncio
+async def test_a_ghost_still_there_after_the_grace_is_real(ghost: Any) -> None:
+    """러너가 끝내 원장을 안 닫으면 다음 대조에서 유령이다(유예는 처음 봐준 때부터 60 초)."""
+    from updown.orchestration.reconcile import GHOST
+
+    board_, state = ghost
+    state["history"] = [_fill("ao-9", 1.0)]
+    assert [item.code for item in await mod.reconcile_once()] == [IN_FLIGHT]
+    mod._FLIGHT_SINCE[GHOST_KEY] -= 2 * mod.FLIGHT_GRACE_S  # pyright: ignore[reportPrivateUsage]
+    assert [item.code for item in await mod.reconcile_once()] == [GHOST]
+    assert board_.session.reconciled is False
+
+
+def test_stop_fired_within_reads_only_exchange_stop_fills() -> None:
+    from updown.orchestration.reconcile import stop_fired_within
+
+    rows = [
+        {"symbol": "A", "text": "ao-1", "finish_time": "1000.0"},
+        {"contract": "B", "text": "ao-2", "finish_time": "990.0"},
+        {"symbol": "C", "text": "ao-3", "finish_time": "900.0"},  # 오래됨
+        {"symbol": "D", "text": "t-run-trade-cl-0", "finish_time": "1000.0"},  # 우리 주문
+        {"symbol": "E", "text": "ao-4", "finish_time": "?"},  # 시각 모름 — 안 봐준다
+        {"symbol": "F", "text": "ao-5", "finish_time": "1010.0"},  # 시계 어긋남(미래) — 안 봐준다
+    ]
+    assert stop_fired_within(rows, now=1001.0, seconds=60.0) == frozenset({"A", "B"})

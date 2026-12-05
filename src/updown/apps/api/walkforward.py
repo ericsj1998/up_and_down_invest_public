@@ -125,6 +125,7 @@ from updown.orchestration.reconcile import (
     compare,
     covered,
     partial_fills,
+    stop_fired_within,
 )
 from updown.orchestration.report.funds import fund_of_member
 from updown.orchestration.walkforward import (
@@ -3481,6 +3482,15 @@ async def reconcile_once() -> list[Finding]:
             for runner in LIVE_RUNNERS.values()
             if runner.instrument.market.value == market and runner.stepping
         )
+        # 🔴 T1199 — 거래소 손절이 **방금** 닫은 종목(이력의 `ao-` 체결): 러너가 그 몫을 원장에서
+        #    닫기까지 십수 ~ 수십 초가 걸린다(30 초 점검). 그 사이의 "원장 보유 · 거래소 0" 은
+        #    유령이 아니라 반영 중이다(7 일 유령 다섯 건 모두 이 꼴). 포지션이 0 인 칸에만 쓴다 —
+        #    고아 · 부분 무방비 판정은 그대로다.
+        fired = stop_fired_within(
+            cast("list[dict[str, str]]", body.get("history", [])),
+            now=time.time(),
+            seconds=FLIGHT_GRACE_S,
+        )
         for symbol in sorted({*positions, *resting, *owned} - {""}):
             row = positions.get(symbol)
             held = int(Decimal(str(row.get("size", "0") or "0"))) if row else 0
@@ -3498,7 +3508,7 @@ async def reconcile_once() -> list[Finding]:
                     # **방금 생긴** 갈림만 설명한다(유예가 지나서도 갈려 있는 것은 그 사이 판이
                     # 움직였든 말든 진짜다 · `FLIGHT_GRACE_S`).
                     moving=(
-                        symbol in moving
+                        (symbol in moving or (held == 0 and symbol in fired))
                         and f"{market}:{symbol}" not in RECON.blocked
                         and _in_grace(f"{market}:{symbol}")
                     ),

@@ -36,6 +36,7 @@ import zlib
 from collections import deque
 from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping, Sequence
 from contextvars import ContextVar
+from dataclasses import dataclass
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
@@ -60,6 +61,7 @@ from updown.analysis.playbook.types import (
     MarketLock,
     OpenBarAdd,
     RefVolPct,
+    SameBarRank,
 )
 from updown.common.costs import DEFAULT_CONFIG_PATH, load_cost_table
 from updown.common.db.models.enums import LogLevel
@@ -1829,28 +1831,54 @@ class _Laps:
 
     def __init__(self) -> None:
         self._marks: list[tuple[str, float]] = [("", time.perf_counter())]
+        self._hold = 0
 
-    def mark(self, name: str) -> None:
+    def mark(self, name: str, *, hold: bool = False) -> None:
         """구간 하나가 끝났다.
 
         Args:
             name: 방금 끝난 구간 이름.
+            hold: 여기서 줄 차례를 받았다(T1199) — 쥔 시간(`held_ms`)을 이 자리부터 잰다.
         """
         self._marks.append((name, time.perf_counter()))
+        if hold:
+            self._hold = len(self._marks) - 1
 
     def payload(self) -> dict[str, object]:
         """기록에 실을 꼴.
 
         Returns:
-            `held_ms`(처음 ~ 마지막 구간 끝) · `stages`(구간별 ms — 1 ms 못 되는 구간은 뺀다).
+            `held_ms`(차례를 받은 자리 ~ 마지막 구간 끝 · 받은 자리를 안 적었으면 처음부터) ·
+            `stages`(구간별 ms — 준비 · 줄 기다림 `rank_wait` 까지 · 1 ms 못 되는 구간은 뺀다).
         """
         stages: dict[str, int] = {}
         for (_prev, before), (name, after) in pairwise(self._marks):
             took = round((after - before) * MS_PER_S)
             if took >= 1:
                 stages[name] = stages.get(name, 0) + took
-        held = round((self._marks[-1][1] - self._marks[0][1]) * MS_PER_S)
+        held = round((self._marks[-1][1] - self._marks[self._hold][1]) * MS_PER_S)
         return {"held_ms": held, "stages": stages}
+
+
+@dataclass(frozen=True, slots=True)
+class _RankPlan:
+    """걸음이 설 같은 봉 차례 줄 — 알린 때 정해 줄 설 때까지 그대로 쓴다 (T1199).
+
+    Attributes:
+        account: 줄을 나눠 쓰는 계좌 이름.
+        key: 봉 열쇠(신호 봉 시작 · 조기 / 마감).
+        symbol: 판 종목.
+        rule: 선언(`same_bar_rank`).
+        early: 조기 줄인가.
+        start: 신호 봉 시작.
+    """
+
+    account: str
+    key: str
+    symbol: str
+    rule: SameBarRank
+    early: bool
+    start: datetime
 
 
 def _plain(value: object) -> object:
@@ -6608,16 +6636,22 @@ class LiveRunner:
             #    줄을 서서 수익 작은 종목부터 걷는다. 차례는 주문까지 보낸 뒤(`place`) 넘긴다.
             #    🔴 T1170 — 조기 줄에는 **선언한 조기 분의 걸음만** 선다. 짧은 축만의 봉 사이
             #    걸음은 줄에 안 서고 자격만 적는다(`_rank_turn` 의 `early=False · sub_at`).
+            #    🔴 T1199 — 여기서는 "온다" 고 **알리기만** 하고, 줄에는 준비(봉 받기 · 값 주입)를
+            #    마친 뒤 판정 바로 앞에서 선다(걸음 본체의 `_join_rank_turn`). 준비를 쥔 채 줄
+            #    앞에 서면 첫 판의 준비(4H 마감에 16 ~ 24 초)가 `wait_s` 를 넘겨 줄이 도착 차례로
+            #    무너졌다.
             rank_early = early and early_minute is not False
+            self._rank_release = None
             if early and not rank_early and sub_at is None:
                 # 조기 분도 아니고 볼 짧은 축 봉도 없는 봉 사이 걸음(시계가 건너뛰는 꼴) — 신호 봉
                 # 마감 걸음이 아니니 마감 줄에 세우지 않는다.
-                self._rank_release = None
+                self._rank_plan = None
             else:
-                self._rank_release = await self._rank_turn(early=rank_early, sub_at=sub_at)
+                self._rank_plan = self._rank_announce(early=rank_early, sub_at=sub_at)
             try:
                 await self._walk_once()
             finally:
+                self._drop_rank_plan()
                 self._end_rank_turn()
                 self._early_step = False
                 self._sub_at = None
@@ -6628,8 +6662,43 @@ class LiveRunner:
 
     _rank_release: Callable[[], None] | None = None
     """T1162 ⑥ — 이번 걸음이 선 줄의 차례 넘김(없으면 None)."""
+    _rank_plan: _RankPlan | None = None
+    """T1199 — 이번 걸음이 "온다" 고 알린 줄(판정 바로 앞에서 서면 비운다 · 없으면 None)."""
     _rank_refs: dict[datetime, Decimal | None] | None = None
     """T1162 ⑥ — 앞 N 봉 봉 종가 기억(판마다 · 처음 쓸 때 만든다)."""
+
+    async def _join_rank_turn(self, laps: _Laps | None = None) -> None:
+        """알려 둔 줄에 **판정 바로 앞에서** 선다 — 걸음 본체가 준비를 마친 자리에서 부른다 (T1199).
+
+        Args:
+            laps: 걸음 구간 시간 — 줄 기다림을 `rank_wait` 로 적고, 차례를 쥔 시간은 그 뒤부터 잰다.
+
+        Note:
+            🔴 2026-12-05 09:00 KST 실서버: 첫 차례 판(DOGE)이 줄을 쥔 채 봉 받기(11.5 초) · 기준
+            국면(6.2 초) 등 준비에 24 초를 써 나머지 다섯 판이 `wait_s`(8 초) 뒤 한꺼번에 도착
+            차례로 걸었다(1.56.0 뒤 4H 마감 걸음 여섯 번 모두). 준비는 펀드 문(자리 · 명목 ·
+            증거금)을 안 건드린다 — 차례가 정하는 것은 판정(`step`) · 주문(`place`) 뿐이라 그 둘만
+            쥔다. 줄 서기가 끝나기 전에 걸음이 취소되면 알림은 `_drop_rank_plan` 이 거둔다.
+        """
+        plan = self._rank_plan
+        if plan is None:
+            return
+        self._rank_release = await LiveRunner._rank_take(self, plan)
+        self._rank_plan = None
+        if laps is not None:
+            laps.mark("rank_wait", hold=True)
+
+    def _drop_rank_plan(self) -> None:
+        """알려 놓고 줄에 못 선 걸음(판정 미룸 · 예외)의 알림을 거둔다 (T1199).
+
+        Note:
+            거두지 않으면 줄이 오지 않을 이 판을 `rank_turn.ANNOUNCED_WAIT_S` 까지 기다린다.
+        """
+        plan, self._rank_plan = self._rank_plan, None
+        if plan is None:
+            return
+        with contextlib.suppress(Exception):  # 줄은 차례만 정한다 — 실패가 걸음을 막지 않는다
+            rank_turn.withdraw(plan.account, plan.key, plan.symbol)
 
     def _end_rank_turn(self, laps: _Laps | None = None) -> None:
         """줄 차례를 넘긴다 — 여러 번 불러도 한 번만 일한다.
@@ -6674,6 +6743,27 @@ class LiveRunner:
             종가는 급전 창(800 봉) 밖이라 REST 로 그 봉 하나를 받아 둔다(판마다 신호 봉당 한 번 ·
             3 초 안 · 못 받으면 점수 없음 = 맨 뒤 · 연구의 "점수 없는 줄"). 어떤 실패도 걸음을
             막지 않는다(줄 없이 걷는다).
+
+            T1199 — 알리기(`_rank_announce`)와 줄 서기(`_rank_take`)를 한 번에 한다. 실계좌 걸음은
+            둘 사이에 준비를 끼운다(`_one_step` → 걸음 본체의 `_join_rank_turn`).
+        """
+        plan = LiveRunner._rank_announce(self, early=early, sub_at=sub_at)
+        if plan is None:
+            return None
+        return await LiveRunner._rank_take(self, plan)
+
+    def _rank_announce(self, *, early: bool, sub_at: datetime | None) -> _RankPlan | None:
+        """자격을 적고, 이 걸음이 줄에 설 걸음이면 그 봉의 줄에 "온다" 고 알린다 (T1199).
+
+        Args:
+            early: 선언한 조기 분의 걸음인가(`_rank_turn` 과 같다).
+            sub_at: 봉 사이 짧은 축 걸음이면 그 시각(`_rank_turn` 과 같다).
+
+        Returns:
+            설 줄. 선언이 없거나 · 자격이 없거나 · 신호 봉 마감 · 조기 걸음이 아니면 None.
+
+        Note:
+            봉 열쇠는 여기서 한 번 정해 줄 서기까지 그대로 쓴다 — 준비가 길어도 같은 봉의 줄에 선다.
         """
         try:
             book = next((b for b in self._session.playbooks if b.same_bar_rank is not None), None)
@@ -6690,7 +6780,29 @@ class LiveRunner:
             now = datetime.now(UTC)
             top = datetime.fromtimestamp(int(now.timestamp()) // secs * secs, tz=UTC)
             start = top if early else top - timedelta(seconds=secs)
-            if early:
+            key = f"{start.isoformat()}|{'early' if early else 'close'}"
+            plan = _RankPlan(account, key, self.instrument.symbol, rule, early, start)
+            rank_turn.announce(account, key, plan.symbol)
+            return plan
+        except Exception as exc:  # 줄은 차례만 정한다 — 실패가 걸음을 막지 않는다
+            self._log.warning(
+                "live_rank_turn_failed", payload={"error": f"{type(exc).__name__}: {exc}"[:200]}
+            )
+            return None
+
+    async def _rank_take(self, plan: _RankPlan) -> Callable[[], None] | None:
+        """알린 줄에 점수를 들고 서서 차례를 기다린다 (T1199 · 점수 · 기록은 예전 그대로).
+
+        Args:
+            plan: `_rank_announce` 가 낸 줄.
+
+        Returns:
+            차례 넘김 함수. 실패하면 None(줄 없이 걷는다 · 알림은 거둔다).
+        """
+        rule, start = plan.rule, plan.start
+        try:
+            secs = interval_seconds(rule.timeframe)
+            if plan.early:
                 forming = self._feed.pending(rule.timeframe)
                 value = None if forming is None or forming.ts != start else forming.close
             else:
@@ -6698,20 +6810,21 @@ class LiveRunner:
                 value = rows[-1].close if rows and rows[-1].ts == start else None
             ref = await self._rank_ref(start - timedelta(seconds=secs * rule.lookback_bars))
             score = lookback_return(value, ref)
-            key = f"{start.isoformat()}|{'early' if early else 'close'}"
             release = await rank_turn.take_turn(
-                account, key, self.instrument.symbol, score, wait_s=float(rule.wait_s)
+                plan.account, plan.key, plan.symbol, score, wait_s=float(rule.wait_s)
             )
             self._log.info(
                 "live_rank_turn",
                 payload={
-                    "key": key,
+                    "key": plan.key,
                     "score": None if score is None else str(score),
-                    "expected": rank_turn.expected(account),
+                    "expected": rank_turn.expected(plan.account),
                 },
             )
             return release
         except Exception as exc:  # 줄은 차례만 정한다 — 실패가 걸음을 막지 않는다
+            with contextlib.suppress(Exception):
+                rank_turn.withdraw(plan.account, plan.key, plan.symbol)
             self._log.warning(
                 "live_rank_turn_failed", payload={"error": f"{type(exc).__name__}: {exc}"[:200]}
             )
@@ -7135,6 +7248,9 @@ class LiveRunner:
         laps.mark("announcements")
         await self._inject_market_lock(datetime.now(UTC))
         laps.mark("market_lock")
+        # 🔴 T1199 — 같은 봉 차례 줄에는 **여기서** 선다(준비를 마친 뒤 · 판정 바로 앞). 위 준비는
+        #    펀드 문을 안 건드려 줄 밖에서 판들이 같이 하고, 차례는 판정 · 주문만 쥔다.
+        await self._join_rank_turn(laps)
         before = next(
             (item for item in self._session.ledger.records if item.outcome is Outcome.OPEN),
             None,
@@ -13502,11 +13618,12 @@ class LiveRunner:
 
             ⚠️ 원장은 여기서 안 고친다. 거래소 응답으로 원장을 되돌리면 결정론 코어가
             계좌 상태에 따라 달라진다 (절대 규칙 #5) — T14 가 그 경계를 정한다.
+
+            🔴 T1199 — 오류 기록 `live_runner_panic_close`("시장가 청산을 보낸다")는 **실제로
+            보내기 바로 앞에서만** 남긴다. 예전에는 들어오자마자 남겨, 거래소가 이미 닫은 몫(던지지
+            않음 · `live_runner_panic_share_gone`)까지 "시장가 정리" 로 읽혔다(12-04 BTC · DOGE —
+            보낸 주문 0).
         """
-        self._log.error(
-            "live_runner_panic_close",
-            payload={"trade_id": held.trade_id, "why": why, "note": "시장가 전량 청산을 보낸다"},
-        )
         if self._shared:
             return await self._panic_close_share(held, why)
         try:
@@ -13552,6 +13669,15 @@ class LiveRunner:
                 # ⭐ 불타기로 더 산 계약도 같이 던진다 (T308) — 처음 크기만 세면
                 #    추가분이 무방비로 남는다.
                 contracts += held.add_contracts
+            self._log.error(
+                "live_runner_panic_close",
+                payload={
+                    "trade_id": held.trade_id,
+                    "why": why,
+                    "contracts": contracts,
+                    "note": "시장가 전량 청산을 보낸다",
+                },
+            )
             done = await self._orders.submit_order(
                 close_order(held, self.instrument, contracts, revision=0)
             )
@@ -13635,6 +13761,7 @@ class LiveRunner:
                         "live_runner_panic_share_gone",
                         payload={
                             "trade_id": held.trade_id,
+                            "why": why,
                             "on_exchange": on_exchange,
                             "others": others,
                             "mine": contracts,
@@ -13652,6 +13779,7 @@ class LiveRunner:
                 "live_runner_panic_share_gone",
                 payload={
                     "trade_id": held.trade_id,
+                    "why": why,
                     "mine": contracts,
                     "by_name": out_by,
                     "note": "이 몫은 거래소에서 이미 나갔다(이름 있는 체결) — 던지지 않는다"
@@ -13670,10 +13798,21 @@ class LiveRunner:
                     "live_runner_panic_share_tp_filled",
                     payload={
                         "trade_id": held.trade_id,
+                        "why": why,
                         "note": "익절 지정가가 이미 다 체결됐다 — 던지지 않는다(대조가 닫는다)",
                     },
                 )
                 return False
+            self._log.error(
+                "live_runner_panic_close",
+                payload={
+                    "trade_id": held.trade_id,
+                    "why": why,
+                    "contracts": contracts,
+                    "share": True,
+                    "note": "그 몫만 시장가로 청산을 보낸다",
+                },
+            )
             done = await self._orders.submit_order(
                 close_order(held, self.instrument, contracts, revision=0)
             )

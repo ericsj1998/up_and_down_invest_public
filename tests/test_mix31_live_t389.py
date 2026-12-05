@@ -80,7 +80,9 @@ class TestLiveDeclaration:
         for leg in LEGS:
             assert books[leg].size_windows is None, leg
         assert books["private_strategy"].fresh_close_hours == 1
-        for leg in set(LEGS) - {"private_strategy"}:
+        # T1199 — 4H 다리 하나도 같은 문(첫 1 시간)을 단다(값 시험은 비공개 배선 시험)
+        fresh = {"private_strategy", "private_strategy"}
+        for leg in set(LEGS) - fresh:
             assert books[leg].fresh_close_hours is None, leg
 
 
