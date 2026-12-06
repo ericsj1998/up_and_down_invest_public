@@ -481,3 +481,355 @@ class TestGuardScript:
 
     def test_inherited_shell_key_stops(self, tmp_path: Path) -> None:
         assert self._problems(self._good(tmp_path), {"GATE_API_KEY": "x"}, tmp_path)
+
+
+# ── 7. 쓰기 거부가 한 곳뿐이라는 전제 ────────────────────────────────
+
+WRITES = frozenset(
+    {"set_leverage", "place_order", "close_position", "cancel_order", "place_stop", "cancel_stop"}
+)
+"""부모 `GateTradeClient` 의 쓰기 메서드 — 새 메서드가 생기면 아래 시험이 갈라 달라고 깨진다."""
+
+_DUMMY_ARGS: dict[str, object] = {
+    "contract": "BTC_USDT",
+    "order_id": "1",
+    "leverage": Decimal(3),
+    "size": 1,
+    "trigger": Decimal(1),
+    "long": True,
+    "idempotency_key": "k",
+    "since": 1,
+    "until": 2,
+}
+"""기본값 없는 인자에 넣을 값(이름으로) — 모르는 이름이 생기면 시험이 깨져 여기 더하게 한다."""
+
+
+def _public_calls() -> dict[str, Any]:
+    """부모 클래스가 정의한 공개 코루틴 메서드(연결 닫기 빼고)."""
+    from updown.marketdata.gate.trade_client import GateTradeClient
+
+    return {
+        name: member
+        for name, member in vars(GateTradeClient).items()
+        if not name.startswith("_") and name != "aclose" and inspect.iscoroutinefunction(member)
+    }
+
+
+class TestOneChokePoint:
+    """`ShadowTradeClient` 는 "부모의 모든 요청이 `_request` 한 곳을 지난다" 에 기댄다."""
+
+    def test_parent_sends_only_from_request(self) -> None:
+        """서명 전송(`self._client`) · 서명 함수는 `_request` 안에서만 — 다른 길이 생기면 깨진다."""
+        path = SRC / "marketdata/gate/trade_client.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        klass = next(
+            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "GateTradeClient"
+        )
+        assert [ast.unparse(b) for b in klass.bases] == []
+        users: set[str] = set()
+        signers: set[str] = set()
+        for func in klass.body:
+            if not isinstance(func, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in ast.walk(func):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr == "_client"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id == "self"
+                ):
+                    users.add(func.name)
+                if isinstance(node, ast.Name) and node.id == "auth_headers":
+                    signers.add(func.name)
+        assert users == {"__init__", "aclose", "_request"}
+        assert signers == {"_request"}
+        # 이 모듈이 네트워크를 여는 다른 수단(웹소켓 · 다른 HTTP 클라이언트 · 소켓)을 들이지 않는다.
+        # httpx 는 전송 계층 **타입 표기**로만 쓴다 — 호출하면 깨진다.
+        banned = {"websockets", "aiohttp", "requests", "socket", "urllib", "http"}
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            assert not {n.split(".")[0] for n in names} & banned, names
+            if isinstance(node, ast.Call):
+                called = ast.unparse(node.func)
+                assert not called.startswith("httpx."), called
+        # 부르는 쪽(`GatePaperAdapter`)도 웹소켓 · HTTP 를 직접 열지 않는다.
+        paper = (SRC / "execution/gate_paper.py").read_text(encoding="utf-8")
+        for word in ("httpx", "websockets", "aiohttp", "Outbound("):
+            assert word not in paper, word
+
+    def test_shadow_client_only_overrides_the_choke_point(self) -> None:
+        from updown.marketdata.gate.trade_client import GateTradeClient
+
+        assert ShadowTradeClient.__mro__ == (ShadowTradeClient, GateTradeClient, object)
+        assert "_request" in vars(ShadowTradeClient)
+        # 쓰기 메서드를 그림자가 따로 덮지 않는다 — 덮으면 `_request` 를 비켜 갈 수 있다.
+        assert not WRITES & set(vars(ShadowTradeClient))
+
+    async def test_every_public_call_stays_off_the_signed_transport(self, state: Path) -> None:
+        """부모의 공개 메서드를 **전부** 불러 본다 — 서명 전송 0 · 쓰기는 모두 거부."""
+        signed, public = _NoNetwork(), _PublicOnly()
+        client = _client(state, public)
+        client._client = Outbound(  # pyright: ignore[reportPrivateUsage]
+            "GATE", base_url="https://signed.invalid", timeout=5, policy=NO_RETRY, transport=signed
+        )
+        refused: set[str] = set()
+        for name, member in sorted(_public_calls().items()):
+            kwargs: dict[str, object] = {}
+            for param in list(inspect.signature(member).parameters.values())[1:]:
+                if param.default is inspect.Parameter.empty:
+                    assert param.name in _DUMMY_ARGS, f"{name}({param.name}) — 시험 표에 더한다"
+                    kwargs[param.name] = _DUMMY_ARGS[param.name]
+            try:
+                await getattr(client, name)(**kwargs)
+            except ShadowWriteRefusedError:
+                refused.add(name)
+            except Exception:  # 읽기의 답 꼴은 이 시험의 일이 아니다
+                continue
+        assert refused == WRITES
+        assert signed.seen == []
+        assert all(request.method == "GET" for request in public.seen)
+        assert client.refused == len(WRITES)
+
+
+# ── 8. 스위치를 읽는 곳은 둘이어도 답은 하나 ─────────────────────────
+
+
+class TestOneSwitch:
+    @pytest.mark.usefixtures("shadow_env")
+    def test_lowercase_name_does_not_split_the_switch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """설정은 `shadow_mode=1` 도 읽고 `shadow_flag()` 는 대문자 이름만 본다 — 갈리면 못 뜬다."""
+        from updown.common.config import shadow_flag
+
+        monkeypatch.delenv("SHADOW_MODE", raising=False)
+        monkeypatch.setenv("shadow_mode", "1")
+        assert shadow_flag() is False
+        with pytest.raises(ConfigurationError, match="읽는 곳마다 다르다"):
+            load_settings()
+
+    @pytest.mark.usefixtures("shadow_env")
+    def test_explicit_off_against_the_flag_stops(self) -> None:
+        from updown.common.config import Settings
+
+        with pytest.raises(ConfigurationError, match="읽는 곳마다 다르다"):
+            Settings(shadow_mode=False)  # pyright: ignore[reportCallIssue]
+
+    @pytest.mark.usefixtures("shadow_env")
+    def test_both_readers_agree_in_shadow_and_outside(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from updown.common.config import shadow_flag
+
+        assert load_settings().shadow_mode is True and shadow_flag() is True
+        monkeypatch.setenv("SHADOW_MODE", "0")
+        assert load_settings().shadow_mode is False and shadow_flag() is False
+        monkeypatch.delenv("SHADOW_MODE")
+        assert load_settings().shadow_mode is False and shadow_flag() is False
+
+    def test_no_third_reader_of_the_switch(self) -> None:
+        """스위치를 읽는 길은 설정과 `shadow_flag()` 뿐 — 환경변수를 직접 읽는 셋째가 없다."""
+        readers: list[str] = []
+        for path in SRC.rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            if '"SHADOW_MODE"' in text or "'SHADOW_MODE'" in text:
+                readers.append(str(path.relative_to(SRC)))
+        assert readers == ["common/config.py"]
+
+
+# ── 9. 보고 — "어긴 것이 없다" 는 통과가 아니다 ──────────────────────
+
+
+def _script(name: str) -> Any:
+    import importlib.util
+    import sys
+
+    root = Path(__file__).resolve().parent.parent / "scripts/ops"
+    spec = importlib.util.spec_from_file_location(name, root / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module  # dataclass 가 모듈을 이름으로 찾는다
+    spec.loader.exec_module(module)
+    return module
+
+
+T0 = datetime(2026, 12, 7, 0, 0, tzinfo=UTC)
+
+
+def _event(kind: str, minute: float, level: str = "info", **body: object) -> dict[str, Any]:
+    from datetime import timedelta
+
+    return {
+        "event_type": kind,
+        "level": level,
+        "payload": body,
+        "_at": T0 + timedelta(minutes=minute),
+    }
+
+
+class TestReportEvidence:
+    def _verdict(self, items: list[dict[str, Any]], **kwargs: Any) -> Any:
+        report = _script("shadow_report")
+        kwargs.setdefault("intended_events", set())
+        kwargs.setdefault("live_seen", {"outbound_failed"})
+        return report.invariants(items, T0, **kwargs)
+
+    def test_no_events_is_unseen_not_a_pass(self) -> None:
+        """사건이 하나도 없으면(안 찍힘 · 이름 바뀜) 일곱 칸 모두 ⚠️ 못 봄이다 — ✅ 가 아니다."""
+        verdict = self._verdict([])
+        assert verdict.failed == []
+        assert len(verdict.unseen) == len(verdict.checks) == 7
+        assert {c.mark for c in verdict.checks} == {"⚠️"}
+
+    def test_each_check_counts_its_own_evidence(self) -> None:
+        items = [
+            _event("live_rank_turn", 30, key="k|early", symbol="A", score="-0.2"),
+            _event("live_rank_turn", 30.1, key="k|early", symbol="B", score="0.1"),
+            _event("live_rank_turn", 30.2, key="solo|early", symbol="C", score="0.3"),
+            _event("live_awaiting_fund", 0.1, symbol="A"),
+            _event("fund_members_released", 1, members=["A", "B"]),
+            _event("fund_rotation_step", 40, done=[]),
+            _event("funding_settle_job_checked", 70, action="computed"),
+            _event("live_early_step", 30, symbol="A"),
+        ]
+        by = {c.label[0]: c for c in self._verdict(items).checks}
+        assert by["①"].seen == 1  # 판 둘 이상이 선 줄만 증거다(혼자 선 줄은 순서를 못 견준다)
+        assert by["②"].seen == 1 and by["③"].seen == 1 and by["④"].seen == 1
+        assert by["⑤"].seen == 4  # 조기 걸음 1 + 차례 줄 3
+        assert by["⑥"].seen == len(items) and by["안"].seen == len(items)
+        assert all(c.mark == "✅" for c in by.values())
+
+    def test_early_job_results_are_not_evidence_for_the_second_check(self) -> None:
+        """첫 바퀴(65 분) 안의 작업 결과만 있으면 ② 는 못 봄 — 실행이 짧았다는 뜻이다."""
+        verdict = self._verdict([_event("funding_settle_job_checked", 10, action="computed")])
+        second = next(c for c in verdict.checks if c.label.startswith("②"))
+        assert second.ok and second.seen == 0 and second.mark == "⚠️" and "65 분" in second.need
+
+    def test_violations_still_fail(self) -> None:
+        items = [
+            _event("live_rank_turn", 30, key="k|close", symbol="A", score="0.5"),
+            _event("live_rank_turn", 30.1, key="k|close", symbol="B", score="-0.5"),
+            _event("run_watch_alarm", 50, "error", code="steps_stall"),
+            _event("live_audit_found", 51, "error", code="judgement_stalled"),
+            _event("shadow_write_refused", 52, "error", method="POST"),
+            _event("fund_rotation_member_failed", 53, "error"),
+            _event("live_awaiting_fund", 0.1, symbol="Z"),
+            _event("market_event_unknown", 80, "warning"),
+        ]
+        failed = " ".join(self._verdict(items).failed)
+        for mark in ("①", "②", "③", "④", "⑤", "⑥", "안전"):
+            assert mark in failed, mark
+
+    def test_judged_candidates_count_as_step_evidence(self) -> None:
+        verdict = self._verdict([], judged=3)
+        fifth = next(c for c in verdict.checks if c.label.startswith("⑤"))
+        assert fifth.seen == 3
+
+    def test_event_names_the_report_reads_exist_in_the_source(self) -> None:
+        """보고가 기대는 사건 · 코드 이름 — 소스에서 바뀌면 "증거 0" 이 아니라 여기서 깨진다."""
+        report = _script("shadow_report")
+        source = "\n".join(p.read_text(encoding="utf-8") for p in SRC.rglob("*.py"))
+        names = (*report.SOURCE_EVENTS, *report.STALL_CODES, *report.STALL_EVENTS)
+        missing = sorted(name for name in names if f'"{name}"' not in source)
+        assert missing == []
+        assert f'{report.JOB_RESULT_SUFFIX}"' in source
+
+    def test_call_rates_split_the_first_minutes(self) -> None:
+        report = _script("shadow_report")
+        items = [
+            _event("ratelimit_paths", 1, venue="GATE", total_n=100),
+            _event("ratelimit_paths", 4, venue="GATE", total_n=50),
+            _event("ratelimit_paths", 15, venue="GATE", total_n=20),
+            _event("ratelimit_paths", 25, venue="BINANCE", total_n=40),
+        ]
+        rates = report.call_rates(items, T0)
+        assert rates["GATE"]["first"] == 150 and rates["GATE"]["first_per_min"] == 30.0
+        assert rates["GATE"]["later"] == 20 and rates["GATE"]["later_per_min"] == 1.0
+        assert rates["BINANCE"]["total"] == 40 and rates["BINANCE"]["first"] == 0
+
+    def test_resource_lines(self) -> None:
+        report = _script("shadow_report")
+        items = [
+            _event("api_memory_beat", 30, rss_mb=410.5),
+            _event("api_memory_beat", 60, rss_mb=436.0),
+            _event("job_finished", 5, job="funding_settle"),
+            _event("funding_settle_job_checked", 5, calls=27, archive_calls=3),
+            _event('HTTP Request: GET https://fapi.binance.com/fapi/v1/x "HTTP/1.1 200 OK"', 5),
+        ]
+        assert report.rss_peak(items) == (436.0, 2)
+        done, called = report.jobs_run(items)
+        assert done == {"funding_settle": 1}
+        assert called == {
+            "funding_settle_job_checked:calls": 27,
+            "funding_settle_job_checked:archive_calls": 3,
+        }
+        assert report.http_hosts(items) == {"fapi.binance.com": 1}
+
+    def test_report_reads_a_packed_run(self, tmp_path: Path) -> None:
+        import lzma
+
+        report = _script("shadow_report")
+        line = json.dumps({"event_type": "x", "ts": "2026-12-07T00:10:00Z", "payload": {}})
+        with lzma.open(tmp_path / "api.jsonl.xz", "wt", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        found = report.events(tmp_path / "api.jsonl", T0, T0.replace(hour=1))
+        assert [item["event_type"] for item in found] == ["x"]
+
+
+# ── 10. 산출물 보관 ──────────────────────────────────────────────────
+
+
+class TestPrune:
+    def _run(self, root: Path, stamp: str, *, body: str = "{}\n" * 2000) -> Path:
+        folder = root / "runs" / stamp
+        folder.mkdir(parents=True)
+        (folder / "api.jsonl").write_text(body, encoding="utf-8")
+        for name in ("report.md", "commit.txt", "stdout.txt", "started_at.txt"):
+            (folder / name).write_text(name, encoding="utf-8")
+        return folder
+
+    def test_finished_runs_are_packed_and_old_runs_thinned(self, tmp_path: Path) -> None:
+        import lzma
+
+        prune = _script("shadow_prune")
+        fresh = self._run(tmp_path, "20261206T000000Z")
+        old = self._run(tmp_path, "20261120T000000Z")
+        size = (fresh / "api.jsonl").stat().st_size
+        done = prune.prune(tmp_path, now=T0, keep_days=14, xz=True)
+        assert done["packed"] == 1 and done["thinned"] == 1 and done["saved_bytes"] > 0
+        assert not (fresh / "api.jsonl").exists()
+        packed = fresh / "api.jsonl.xz"
+        assert packed.stat().st_size < size
+        with lzma.open(packed, "rt", encoding="utf-8") as handle:
+            assert handle.read() == "{}\n" * 2000  # 잃는 것 없이
+        assert (fresh / "stdout.txt").exists()
+        assert sorted(p.name for p in old.iterdir()) == ["commit.txt", "report.md"]
+        # 두 번 돌려도 같다(이미 눌린 것 · 이미 줄인 것은 그대로).
+        again = prune.prune(tmp_path, now=T0, keep_days=14, xz=True)
+        assert again == {"packed": 0, "thinned": 0, "saved_bytes": 0}
+
+    def test_running_run_is_left_alone(self, tmp_path: Path) -> None:
+        import os
+
+        prune = _script("shadow_prune")
+        live = self._run(tmp_path, "20261101T000000Z")  # 묵었어도 돌고 있으면 안 건드린다
+        (tmp_path / "pid").write_text(str(os.getpid()), encoding="utf-8")
+        (tmp_path / "current").symlink_to(live)
+        done = prune.prune(tmp_path, now=T0, keep_days=14, xz=True)
+        assert done == {"packed": 0, "thinned": 0, "saved_bytes": 0}
+        assert (live / "api.jsonl").exists() and (live / "stdout.txt").exists()
+
+    def test_switches_come_from_the_environment(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        prune = _script("shadow_prune")
+        folder = self._run(tmp_path, "20261206T000000Z")
+        monkeypatch.setenv("SHADOW_XZ", "0")
+        monkeypatch.setenv("SHADOW_KEEP_DAYS", "30")
+        assert prune.main(["shadow_prune.py", str(tmp_path)]) == 0
+        assert (folder / "api.jsonl").exists()
+        assert "30 일" in capsys.readouterr().out

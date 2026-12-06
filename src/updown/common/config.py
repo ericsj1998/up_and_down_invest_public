@@ -403,7 +403,8 @@ class Settings(BaseSettings):
 
         Raises:
             ConfigurationError: 그림자 모드인데 `APP_ENV=live` · `LIVE_ORDERS` · Gate 실계좌
-                키 · 상태 파일 없음 가운데 하나라도 맞는 경우.
+                키 · 상태 파일 없음 가운데 하나라도 맞는 경우. 또 이 설정의 `shadow_mode` 와
+                `shadow_flag()` 가 다른 경우(스위치를 읽는 두 곳이 갈림).
 
         Note:
             이중 잠금의 한 층이다 — 프로세스가 뜨는 순간 막는다. 다른 층은 주문 어댑터
@@ -411,6 +412,16 @@ class Settings(BaseSettings):
             테스트넷 키(`GATE_TESTNET_*` · 이 설정 밖 환경변수)는 시작 검사 스크립트
             (`scripts/ops/shadow_guard.py`)가 본다.
         """
+        # 🔴 스위치를 읽는 곳이 둘이다 — 이 설정(`shadow_mode` · 판 · 주문 어댑터가 본다)과
+        #    `shadow_flag()`(알림이 본다 · 환경변수 이름 그대로). 설정은 이름의 대소문자를 안
+        #    가려 `shadow_mode=1` 도 읽지만 `shadow_flag()` 는 `SHADOW_MODE` 만 본다 — 둘이
+        #    갈리면 판은 관찰 전용인데 알림은 나가거나(또는 그 반대) 한다. 갈리면 뜨지 않는다.
+        if self.shadow_mode != shadow_flag():
+            raise ConfigurationError(
+                f"그림자 스위치가 읽는 곳마다 다르다 — 설정 shadow_mode={self.shadow_mode} · "
+                f"환경변수 {SHADOW_FLAG}={shadow_flag()}. 이름을 대문자 {SHADOW_FLAG} 하나로 "
+                "적는다(T1180)"
+            )
         if not self.shadow_mode:
             return self
         wrong: list[str] = []
@@ -572,7 +583,8 @@ def shadow_flag() -> bool:
     Note:
         알림처럼 설정 없이도 불리는 길(시험 · 보조 스크립트)이 "그림자면 끈다" 만 알면 될 때 쓴다.
         그림자 프로세스 자체는 기동 때 `load_settings()` 가 잠금까지 검증한다
-        (`Settings._shadow_never_holds_order_keys`).
+        (`Settings._shadow_never_holds_order_keys`) — 거기서 이 값과 `Settings.shadow_mode` 가
+        다르면 기동이 실패한다(스위치를 읽는 곳이 둘이어도 답은 하나).
     """
     return os.environ.get(SHADOW_FLAG, "").strip().lower() in _TRUTHY
 
