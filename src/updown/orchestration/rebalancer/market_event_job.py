@@ -14,15 +14,21 @@
    `give_up_minute` 를 넘기면 그 정시를 "모름" 으로 정하고 오류로 남긴다(그 발동은 없다 · #8).
 2. 발동이 아니면 끝(받기 상태만 성공으로 — 러너가 갈래를 안다). 펀딩 순위가 이미 문턱 안이면
    그날 순위 문을 미리 지어 둔다(발동 때 몇 분을 아낀다 · 하루 한 번).
-3. 발동이면 순위 문 종목마다 앞 펀딩(공개 원천)을 받아 평균을 내고 가장 낮은 몇을 고른 뒤,
-   **그때의** 주문 거래소 계약 표 · 가격비로 짝짓는다. 짝을 못 지은 종목(계약 없음 · 멈춤 ·
-   폐지 공지)은 건너뛰고 센다 — 🔴 다음 순위로 채우지 않는다. 사건 시각 = t(진입 봉 시작) ·
-   본 시각 = 지금. 짝을 지은 줄만 러너 · 우주 점검에 보인다(판은 본 시각부터 뜬다).
+3. 발동이면 순위 문 종목의 앞 펀딩을 공개 원천의 **전 종목 길로 한 번에** 받아(호출 몇 번)
+   종목마다 평균을 내고 가장 낮은 몇을 고른 뒤, **그때의** 주문 거래소 계약 표 · 가격비로
+   짝짓는다. 짝을 못 지은 종목(계약 없음 · 멈춤 · 폐지 공지)은 건너뛰고 센다 — 🔴 다음 순위로
+   채우지 않는다. 사건 시각 = t(진입 봉 시작) · 본 시각 = 지금. 짝을 지은 줄만 러너 · 우주
+   점검에 보인다(판은 본 시각부터 뜬다).
 
-🔴 **부분 자료로 고르지 않는다** — 순위 문 종목 하나라도 펀딩을 못 받으면(오류 · 정산이
-지났는데 원천에 아직 없음) 그 점검은 고르지 않고 다음 점검 분에 다시 한다(경계의 종목 하나가
+🔴 **부분 자료로 고르지 않는다** — 전 종목 펀딩을 못 받거나(오류) 순위 문 종목 하나라도 정산이
+지났는데 원천에 아직 없으면 그 점검은 고르지 않고 다음 점검 분에 다시 한다(경계의 종목 하나가
 빠져도 고른 셋이 달라진다).
 앞 창에 정산이 없는 종목(상장 직후 등)은 "값 없음" 으로 후보가 아니다(연구 셈과 같다).
+
+🔴 **종목마다 펀딩을 부르지 않는다** — 순위 문 약 200 종목을 하나씩 부르던 꼴이 실서버 IP 에서
+403 으로 거절당했다(2026-12-05 ~ 06 · 발동 정시 넷을 "모름" 으로 버림 · 정산 작업도 같은 까닭으로
+전 종목 길로 바꿨다 · T1172). 전 종목 길이 실패해도 종목별 길로 물러서지 않는다 — 그 길이 다시
+403 을 부른다. 다음 점검 분에 전 종목 길로 다시 본다.
 """
 
 from __future__ import annotations
@@ -83,7 +89,8 @@ class MarketEventJobConfig:
         rank_days_back: 순위 열을 내려고 읽는 정산 줄의 앞 여유(일 · 창 일수에 더한다).
         fund_pad_hours: 종목 펀딩을 받을 때 평균 창 앞으로 더 받는 시간(첫 정산 간격을 셀 줄).
         rank_pace_s: 순위 문 봉 받기 간격(초).
-        fund_pace_s: 종목 펀딩 받기 간격(초) — 공개 원천 펀딩 길 한도(5 분 500 번)에 맞춘다.
+        fund_pace_s: 전 종목 펀딩 쪽 받기 간격(초) — 공개 원천 펀딩 길 한도(IP 마다 5 분 500 번)
+            안이다(발동 점검 한 번에 쪽 열두 개 안팎).
     """
 
     check_minutes: tuple[int, ...] = (1, 3, 5, 8)
@@ -160,9 +167,13 @@ type RefSource = Callable[[str, datetime, datetime], Awaitable[Mapping[datetime,
 type MembersSource = Callable[[MarketOnsetRule, date, datetime], Awaitable[frozenset[str]]]
 """(규칙, 그날, 지금) → 그날 순위 문 이름들 — 한 종목이라도 못 받으면 예외."""
 type FundingSource = Callable[
-    [str, datetime, datetime], Awaitable[Sequence[tuple[datetime, Decimal]]]
+    [frozenset[str], datetime, datetime],
+    Awaitable[Mapping[str, Sequence[tuple[datetime, Decimal]]]],
 ]
-"""(순위 이름, 시작, 끝) → 정산 `(시각, 요율 소수)` 오름차순 — 상장 전은 빈 열 · 못 받으면 예외."""
+"""(순위 문 이름들, 시작, 끝) → `{이름: 정산 (시각, 요율 소수) 오름차순}` — 전 종목 길로 한 번에.
+
+이름마다 심볼별 길(`funding_history`)과 같은 줄이어야 한다. 상장 전은 빈 열(열쇠가 없어도 빈 열로
+읽는다) · 끝까지 못 받으면 예외(받은 일부를 돌려주지 않는다)."""
 
 
 class MarketEventStore(Protocol):
@@ -228,15 +239,36 @@ async def _means(
     at: datetime,
     cfg: MarketEventJobConfig,
 ) -> dict[str, Decimal | None]:
-    """순위 문 종목마다 앞 `pick_hours` 시간 펀딩 평균 — 하나라도 못 받으면 예외."""
+    """순위 문 종목마다 앞 `pick_hours` 시간 펀딩 평균 — 전 종목 펀딩을 한 번 받아 나눈다.
+
+    Args:
+        rule: 갈래 규칙(`pick_hours`).
+        members: 그날 순위 문 이름들.
+        funding: 전 종목 펀딩 원천(점검 한 번에 한 번 부른다).
+        at: 발동 정시.
+        cfg: 설정(`fund_pad_hours` — 첫 정산 간격을 셀 앞 여유).
+
+    Returns:
+        `{이름: 평균 % / 8h}` — 앞 창에 정산이 없으면 None(상장 전 = 빈 열).
+
+    Raises:
+        MarketEventFeedError: 전 종목 펀딩을 못 받았거나, 한 종목이라도 정산이 지났는데 원천에
+            아직 없을 때 — 다음 점검 분에 다시(부분 자료로 고르지 않는다).
+
+    Note:
+        종목마다 `normalized_rows` → `_stale_next` → `funding_mean` 은 종목별로 받던 때와 같다 —
+        받는 길만 바뀌었다(같은 정산 줄이면 같은 평균 · 같은 고르기).
+    """
     start = at - timedelta(hours=rule.pick_hours + cfg.fund_pad_hours)
+    try:
+        got = await funding(members, start, at)
+    except Exception as exc:
+        raise MarketEventFeedError(
+            f"펀딩(전 종목 · 순위 문 {len(members)}): {type(exc).__name__}: {exc}"[:200]
+        ) from exc
     out: dict[str, Decimal | None] = {}
     for name in sorted(members):
-        try:
-            raw = await funding(name, start, at)
-        except Exception as exc:
-            raise MarketEventFeedError(f"펀딩 {name}: {type(exc).__name__}: {exc}"[:200]) from exc
-        rows = normalized_rows(raw)
+        rows = normalized_rows(got.get(name, ()))
         if _stale_next(rows, at):
             raise MarketEventFeedError(f"펀딩 {name}: 정산이 지났는데 원천에 아직 없다")
         out[name] = funding_mean(rows, at, rule.pick_hours)
@@ -461,7 +493,7 @@ async def run_market_events(
         ranks: 정산 가운데값 줄 원천.
         ref: 기준 종목 1H 종가 원천.
         members: 순위 문 원천.
-        funding: 종목 펀딩 원천.
+        funding: 전 종목 펀딩 원천(순위 문 이름들을 한 번에 · 종목마다 부르지 않는다).
         mapper: 계약 짝짓기(순위 이름 그대로 · `exact`).
         now: 지금(UTC · 결정론 시험을 위해 받는다).
         cfg: 설정.

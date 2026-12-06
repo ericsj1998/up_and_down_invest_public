@@ -18,6 +18,7 @@ import pytest
 
 from updown.analysis.announcements import AnnouncementConfigError
 from updown.analysis.indicators.market_lock import funding_mean
+from updown.analysis.market_onset import MarketOnsetRule, pick_symbols
 from updown.analysis.playbook.types import FundingRankRule
 from updown.marketdata.binance import universe_source
 from updown.marketdata.binance.client import BinanceApiError
@@ -327,13 +328,14 @@ def _coin(*, newest: bool = True) -> list[Row]:
 
 
 class TestCallersAtTheSettlementHour:
-    """심볼별 읽기를 쓰는 다른 두 곳 — 정산 정시에 그 정산을 읽고, 격자가 어긋나지 않는다."""
+    """정산 작업 밖의 펀딩 읽기 두 곳(시장 사건 = 전 종목 길 · 판 = 심볼별 길) — 정산 정시에 그
+    정산을 읽고, 격자가 어긋나지 않는다."""
 
     def _means(self, exchange: Exchange, at: datetime) -> dict[str, Decimal | None]:
         src = _source(exchange)
 
-        async def funding(name: str, start: datetime, end: datetime) -> Any:
-            return await src.funding_history(name, start, end)
+        async def funding(names: frozenset[str], start: datetime, end: datetime) -> Any:
+            return await src.funding_histories(names, start, end)  # 시장 사건 작업의 실제 길
 
         rule = cast("Any", SimpleNamespace(pick_hours=24))
         cfg = market_event_job.MarketEventJobConfig()
@@ -387,6 +389,162 @@ class TestCallersAtTheSettlementHour:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         assert self._read(monkeypatch, Exchange(_coin(newest=False)), LATEST) is None
+
+
+def wave(symbol: str, hours: int, base: int, *, late_ms: int, since: datetime = FIRST) -> list[Row]:
+    """`since` ~ `LATEST` 를 `hours` 간격으로 — 요율이 base-1 · base · base+1(1e-5 단위)로 돈다."""
+    out: list[Row] = []
+    at, k = since, 0
+    while at <= LATEST:
+        out.append((symbol, ms(at) + late_ms, str(Decimal(base + k % 3 - 1) / 100000)))
+        at += hours * H
+        k += 1
+    return out
+
+
+MEMBERS = frozenset({"E0USDT", "E1USDT", "F0USDT", "F1USDT", "G0USDT", "NEWUSDT", "GONEUSDT"})
+"""순위 문 자리 — `GONEUSDT` 는 줄이 하나도 없다(상장 전)."""
+
+
+def _members_market(*, late_ms: int) -> list[Row]:
+    """순위 문 꼴 시장 — 간격 8 · 4 · 1 시간 · 창 안 상장 · 같은 분 둘째 줄 · 순위 문 밖 계약."""
+    rows = wave("E0USDT", 8, -40, late_ms=late_ms)
+    rows += wave("E1USDT", 8, 30, late_ms=late_ms)  # 문턱(0) 위
+    rows += wave("F0USDT", 4, -10, late_ms=late_ms)  # 4 시간 — 한 번 요율이 작다(간격으로 맞춤)
+    rows += wave("F1USDT", 4, -25, late_ms=late_ms)
+    rows += wave("G0USDT", 1, -3, late_ms=late_ms)  # 1 시간
+    rows += wave("NEWUSDT", 8, -90, late_ms=late_ms, since=LATEST - 16 * H)  # 창 안에서 상장
+    rows += wave("OUTUSDT", 8, -500, late_ms=late_ms)  # 순위 문 밖 — 가장 낮아도 안 든다
+    rows += series("IDXUSDT", 8, "0.5", late_ms=late_ms)
+    # 같은 분의 둘째 줄(정각 + 5 ms) — late_ms 6 이면 이 줄이 먼저 와서 든다 · 0 이면 버린다
+    rows.append(("E0USDT", ms(LATEST - 8 * H) + 5, "0.0099"))
+    return rows
+
+
+def _onset_rule() -> MarketOnsetRule:
+    return MarketOnsetRule(
+        kind="k1",
+        funding=FundingRankRule("X", 8, 1, 1, 10, 2),
+        rank_max=Decimal("0.2"),
+        ref_hours=2,
+        ref_rise=Decimal("0.01"),
+        ref_symbol="REFUSDT",
+        pick_n=3,
+        pick_hours=24,
+        pick_below=Decimal(0),
+        pick_source="X",
+        quote="USDT",
+        exclude_prefix=(),
+        rank_source="X",
+        rank_top=5,
+        rank_days=3,
+        rank_min_age_days=1,
+    )
+
+
+class FailsAfterOnePage(Exchange):
+    """전 종목 길의 둘째 쪽부터 403 — 첫 쪽은 이미 받은 꼴(부분 자료)."""
+
+    async def get_json(self, path: str, params: dict[str, str] | None = None) -> Any:
+        if path == PATH and params is not None and "symbol" not in params and self.bulk_calls():
+            self.calls.append(dict(params))
+            raise BinanceApiError("403 <html>forbidden</html>", status_code=403)
+        return await super().get_json(path, params)
+
+
+class TestMarketEventBulkEqualsPerSymbol:
+    """시장 상태 발동 사건의 펀딩 읽기 — 전 종목 길이 종목별 길과 같은 줄 · 같은 평균 · 같은 고르기.
+
+    종목마다 부르던 꼴이 실서버 IP 에서 403 이라(2026-12-05 ~ 06) 전 종목 길로 바꿨다. 같은 정산
+    줄이면 두 길의 결과가 글자까지 같아야 한다(결정론 · 연구 셈과 같은 값 · 절대 규칙 #5).
+    """
+
+    def _means(self, exchange: Exchange, at: datetime, *, bulk: bool) -> dict[str, Decimal | None]:
+        """작업의 `_means` 를 전 종목 길(지금) 또는 종목별 길(옛 꼴)로 돌린다."""
+        src = _source(exchange)
+
+        async def funding(names: frozenset[str], start: datetime, end: datetime) -> Any:
+            if bulk:
+                return await src.funding_histories(names, start, end)
+            return {n: await src.funding_history(n, start, end) for n in sorted(names)}
+
+        means = market_event_job._means  # pyright: ignore[reportPrivateUsage]
+        cfg = market_event_job.MarketEventJobConfig()
+        return asyncio.run(means(_onset_rule(), MEMBERS, funding, at, cfg))
+
+    @pytest.mark.parametrize("late_ms", [0, 6])
+    def test_bulk_rows_equal_the_per_symbol_rows(
+        self, monkeypatch: pytest.MonkeyPatch, late_ms: int
+    ) -> None:
+        monkeypatch.setattr(universe_source, "_FUNDING_PAGE", 11)  # 쪽이 ms 묶음 중간에서 끊긴다
+        exchange = Exchange(_members_market(late_ms=late_ms))
+        src = _source(exchange)
+        start = LATEST - 48 * H  # at - pick_hours(24) - fund_pad_hours(24)
+        bulk = asyncio.run(src.funding_histories(MEMBERS, start, LATEST))
+        bulk_calls = list(exchange.calls)
+        each = {n: asyncio.run(src.funding_history(n, start, LATEST)) for n in MEMBERS}
+        assert bulk == each  # 심볼마다 같은 줄 · 같은 차례 · 같은 요율(Decimal 글자까지)
+        assert set(bulk) == MEMBERS and bulk["GONEUSDT"] == []  # 상장 전 = 빈 열
+        assert [at for at, _r in bulk["NEWUSDT"]] == [LATEST - 16 * H, LATEST - 8 * H, LATEST]
+        assert len(bulk["G0USDT"]) == 49 and bulk["G0USDT"][0][0] == start  # 창 양끝 포함
+        assert len(bulk_calls) > 1 and all("symbol" not in c for c in bulk_calls)
+        assert all(c["endTime"] == str(ms(LATEST) + 29_999) for c in bulk_calls)  # 같은 창 규칙
+
+    @pytest.mark.parametrize(
+        ("late_ms", "at", "picks"),
+        [
+            (0, LATEST, ("NEWUSDT", "F1USDT", "E0USDT")),
+            (6, LATEST, ("NEWUSDT", "F1USDT", "G0USDT")),  # 둘째 줄이 먼저 와 E0 가 문턱 위로
+            (0, LATEST - 3 * H, ("NEWUSDT", "F1USDT", "E0USDT")),  # 정산 사이 정시
+            (6, LATEST - 3 * H, ("NEWUSDT", "F1USDT", "G0USDT")),
+        ],
+    )
+    def test_same_means_and_same_picks(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        late_ms: int,
+        at: datetime,
+        picks: tuple[str, ...],
+    ) -> None:
+        monkeypatch.setattr(universe_source, "_FUNDING_PAGE", 11)
+        bulk_x, each_x = (
+            Exchange(_members_market(late_ms=late_ms)),
+            Exchange(_members_market(late_ms=late_ms)),
+        )
+        got_bulk = self._means(bulk_x, at, bulk=True)
+        got_each = self._means(each_x, at, bulk=False)
+        assert got_bulk == got_each  # 같은 평균(Decimal 글자까지)
+        rule = _onset_rule()
+        chosen = pick_symbols(rule, MEMBERS, got_bulk)
+        assert chosen == pick_symbols(rule, MEMBERS, got_each)  # 같은 고르기
+        assert chosen.picks == picks and chosen.unknown == 1 and chosen.above >= 1
+        assert got_bulk["GONEUSDT"] is None  # 상장 전 = 값 없음(후보 아님)
+        assert bulk_x.symbol_calls() == [] and len(each_x.symbol_calls()) == len(MEMBERS)
+
+    @pytest.mark.parametrize("bulk", [True, False])
+    def test_a_member_whose_settlement_is_not_posted_waits_on_both_paths(self, bulk: bool) -> None:
+        # 4 시간 종목의 정각 정산이 아직 없다(거래소가 덜 냄) — 두 길 모두 그 점검은 고르지 않는다
+        rows = [r for r in _members_market(late_ms=6) if r[0] != "F1USDT" or r[1] < ms(LATEST)]
+        with pytest.raises(market_event_job.MarketEventFeedError, match=r"F1USDT.*아직 없다"):
+            self._means(Exchange(rows), LATEST, bulk=bulk)
+
+    def test_a_failed_bulk_read_is_a_feed_error_without_per_symbol_calls(self) -> None:
+        exchange = Exchange(_members_market(late_ms=6))
+        exchange.bulk_error = BinanceApiError("403 <html>forbidden</html>", status_code=403)
+        with pytest.raises(market_event_job.MarketEventFeedError, match="전 종목"):
+            self._means(exchange, LATEST, bulk=True)
+        # 종목별 길로 물러서지 않는다 — 그 길이 403 을 다시 부른다
+        assert exchange.symbol_calls() == [] and len(exchange.bulk_calls()) == 1
+
+    def test_a_bulk_read_cut_after_a_page_is_not_used_in_part(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(universe_source, "_FUNDING_PAGE", 11)
+        exchange = FailsAfterOnePage(_members_market(late_ms=6))
+        src = _source(exchange)
+        with pytest.raises(UniverseSourceError):
+            asyncio.run(src.funding_histories(MEMBERS, LATEST - 48 * H, LATEST))
+        assert len(exchange.bulk_calls()) == 2 and exchange.symbol_calls() == []
 
 
 class TestConfig:

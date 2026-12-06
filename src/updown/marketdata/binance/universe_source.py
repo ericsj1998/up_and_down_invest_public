@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Collection
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -625,6 +625,53 @@ class BinanceUniverseSource:
                 )
             cursor, given = last, at_last
         raise UniverseSourceError(f"fundingRate(전 종목) 쪽 수가 {_FUNDING_MAX_PAGES} 를 넘었다")
+
+    async def funding_histories(
+        self, symbols: Collection[str], start: datetime, end: datetime
+    ) -> dict[str, list[tuple[datetime, Decimal]]]:
+        """여러 심볼의 정산 펀딩을 전 종목 길로 한 번에 — 심볼마다 `funding_history` 와 같은 줄.
+
+        Args:
+            symbols: 바이낸스 이름들(시장 상태 발동 사건의 순위 문 등).
+            start: 첫 정산(포함 · UTC).
+            end: 마지막 정산(포함 · UTC).
+
+        Returns:
+            `{심볼: [(정산 시각, 요율)] 오름차순}` — 물은 심볼은 모두 열쇠로 든다. 창 안에
+            정산이 없는 심볼(상장 전 · 폐지 뒤)은 빈 열이다(심볼별 길과 같다).
+
+        Raises:
+            UniverseSourceError: 전 종목 길을 끝까지 못 받았을 때(`funding_pages`). 받은 일부는
+                돌려주지 않는다 — 부분 자료로 고르지 않게(#8).
+
+        Note:
+            심볼마다 `/fapi/v1/fundingRate?symbol=` 을 부르면 수백 번이다 — 그 꼴이 실서버 IP 에서
+            403 으로 거절당했다(정산 작업 2026-12-04 · 시장 상태 발동 작업 2026-12-05 ~ 06: 1 분에
+            심볼 백수십 개를 받은 뒤 403 · 그 뒤 몇 분은 첫 호출부터 403). 이 길은 창 48 시간이면
+            호출 열두 번 안팎이다(닷새 창 31 번 실측 · T1172 에서 비례). 심볼별 길과 같은 줄이 되는
+            까닭:
+
+            - 창 · 분 맞춤 규칙이 같다(`funding_ask_window` · `settle_minute_ms` · 맞춘 시각이 창
+              밖이면 버림 — 둘 다 `funding_pages` · `funding_history` 안에서 같은 함수로 한다).
+            - 같은 심볼 · 같은 분의 줄이 둘이면 먼저 온 것만 든다. 두 길 모두 찍힌 ms 오름차순으로
+              오므로 "먼저" 가 같은 줄이다(`funding_history` 의 `seen`).
+            - 끝에 시각으로 다시 정렬한다(`funding_history` 와 같은 안정 정렬).
+
+            다른 점 하나: 심볼별 길은 거래소가 상태로 거절한 심볼(`-1122`)을 빈 열로 두지만 전 종목
+            길에는 그런 거절이 없다 — 거래소가 낸 줄은 그대로 든다.
+        """
+        wanted = frozenset(symbols)
+        out: dict[str, list[tuple[datetime, Decimal]]] = {name: [] for name in sorted(wanted)}
+        seen: set[tuple[str, datetime]] = set()
+        async for page in self.funding_pages(start, end):
+            for symbol, at, rate in page:
+                if symbol not in wanted or (symbol, at) in seen:
+                    continue
+                seen.add((symbol, at))
+                out[symbol].append((at, rate))
+        for rows in out.values():
+            rows.sort(key=lambda item: item[0])
+        return out
 
     async def daily_quotes(self, symbol: str, q: date, lookback_days: int) -> dict[date, float]:
         """심볼 하나의 [q - lookback - 1 일, q) 닫힌 일봉 거래대금.

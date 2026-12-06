@@ -209,6 +209,7 @@ def _sources(
     before: str = "100.5",
     funding_fail: set[str] | None = None,
     members_calls: list[date] | None = None,
+    funding_calls: list[tuple[frozenset[str], datetime, datetime]] | None = None,
 ) -> dict[str, Any]:
     fail: set[str] = funding_fail if funding_fail is not None else set()
     rates = {"AUSDT": "-0.0002", "BUSDT": "-0.0005", "CUSDT": "0.0001", "DUSDT": "-0.0001"}
@@ -228,11 +229,17 @@ def _sources(
             members_calls.append(day)
         return frozenset(rates)
 
-    async def funding(name: str, _start: datetime, _end: datetime) -> Any:
-        if name in fail:
+    async def funding(names: frozenset[str], start: datetime, end: datetime) -> Any:
+        # 전 종목 길 자리 — 점검 한 번에 순위 문 전부를 한 번에 받는다(못 받으면 통째로 예외)
+        if funding_calls is not None:
+            funding_calls.append((names, start, end))
+        if names & fail:
             raise RuntimeError("down")
-        r = Decimal(rates[name])
-        return [(T - 16 * H, r), (T - 8 * H, r), (T, r)]
+        out: dict[str, Any] = {}
+        for name in names:
+            r = Decimal(rates[name])
+            out[name] = [(T - 16 * H, r), (T - 8 * H, r), (T, r)]
+        return out
 
     async def mapper(tokens: Any) -> Any:
         table = {"AUSDT": "A_USDT", "BUSDT": None}
@@ -294,6 +301,26 @@ class TestJob:
         # 늦게 다시 받아져도 그 정시는 정했다
         (out3,) = _run(store, state, T + timedelta(minutes=9, seconds=30))
         assert out3.verdict == "done" and not store.rows
+
+    def test_funding_is_read_once_per_check_for_all_members(self) -> None:
+        # 종목마다 부르던 꼴(순위 문 수만큼)이 실서버에서 403 — 점검 한 번에 한 번, 순위 문 전부를
+        store, state = FakeStore(), MarketEventState()
+        calls: list[tuple[frozenset[str], datetime, datetime]] = []
+        (out,) = _run(store, state, T + timedelta(minutes=1), funding_calls=calls)
+        assert out.verdict == "fire"
+        cfg = MarketEventJobConfig()
+        start = T - timedelta(hours=24 + cfg.fund_pad_hours)  # at - pick_hours - fund_pad_hours
+        assert calls == [(frozenset({"AUSDT", "BUSDT", "CUSDT", "DUSDT"}), start, T)]
+
+    def test_one_failed_bulk_read_retries_the_whole_pick(self) -> None:
+        store, state = FakeStore(), MarketEventState()
+        calls: list[tuple[frozenset[str], datetime, datetime]] = []
+        (out,) = _run(
+            store, state, T + timedelta(minutes=1), funding_fail={"AUSDT"}, funding_calls=calls
+        )
+        assert out.verdict == "unknown:picks" and not store.rows and len(calls) == 1
+        (out2,) = _run(store, state, T + timedelta(minutes=3), funding_calls=calls)
+        assert out2.verdict == "fire" and out2.picks == ("BUSDT", "AUSDT") and len(calls) == 2
 
     def test_rank_out_of_window_is_off(self) -> None:
         store, state = FakeStore(), MarketEventState()

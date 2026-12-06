@@ -1109,7 +1109,9 @@ def register_market_event_job(
         점검 한 번 = 정산 가운데값 줄 DB 읽기 하나 + 기준 종목 1H 봉 한 번(순위 거래소 공개 ·
         가중치 1)이 거의 전부다. 펀딩 순위가 문턱 안인 날은 그날 순위 문(순위 거래소 무기한마다
         30 일 1H 봉 · 약 650 번 · 간격 `rank_pace_s`)을 한 번 미리 짓는다. 발동한 정시에만 순위 문
-        종목마다 앞 펀딩(약 200 번 · 간격 `fund_pace_s`) · 두 거래소 시세 · 계약 표를 한 번씩.
+        종목의 앞 펀딩(전 종목 길 · 창 48 시간이면 호출 열두 번 안팎 · 간격 `fund_pace_s`) ·
+        두 거래소 시세 · 계약 표를 한 번씩. 🔴 펀딩을 종목마다(약 200 번) 부르면 실서버 IP 에서
+        403 으로 거절당한다(2026-12-05 ~ 06 · 발동 정시 넷이 모름) — 그 길로 물러서지 않는다.
         정한 정시는 프로세스 기억에 둔다(재시작하면 그 정시를 다시 본다 — 같은 열쇠 줄은 먼저 적힌
         것이 남는다). 실패는 작업 안에서 표 · 경고 · 알림으로 남는다(#8).
     """
@@ -1158,10 +1160,11 @@ def register_market_event_job(
         finally:
             await src.aclose()
 
-    async def funding(name: str, start: datetime, end: datetime) -> Any:
+    async def funding(names: frozenset[str], start: datetime, end: datetime) -> Any:
+        # 전 종목 길로 한 번에 — 종목마다 부르는 꼴은 실서버 IP 에서 403 이다(T1172 · 위 Note).
         src = universe_source(pace_s=cfg.fund_pace_s)
         try:
-            return await src.funding_history(name, start, end)
+            return await src.funding_histories(names, start, end)
         finally:
             await src.aclose()
 
