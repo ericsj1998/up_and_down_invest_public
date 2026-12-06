@@ -206,6 +206,13 @@ live-check: ## 라이브 점검 — 지금 · 최근 7일 · 신호 · 이유(�
 live-check-report: ## 라이브 점검 — 마지막 스냅샷으로 보고서만
 	uv run python scripts/research/live_check.py --days 7
 
+# ── 배포 뒤 점검 (post-deploy-check · T1222 · 2026-12-07) ─────────────────
+# 배포가 끝난 직후 한 번 · 발동 정시(:00)가 지난 뒤(:10 쯤) 한 번 더 — 서버 읽기만 · 한 장 · ⛔ 이 있으면 끝 값 1.
+#   make post-deploy-check      기대 버전 = 저장소 마지막 v<버전> 태그(ship.sh 가 배포 끝에 남긴 태그)
+.PHONY: post-deploy-check
+post-deploy-check: ## 배포 뒤 첫 바퀴 점검 — 버전 · 리더 · 손절 · 외부 호출 거절 · 새 입력 · 오류(서버 읽기만)
+	bash scripts/ops/remote.sh scripts/ops/post_deploy_check.sh $$(git tag --list 'v[0-9]*' --sort=-creatordate | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | head -1)
+
 # ── 연구 자료 갱신(T577) ─────────────────────────────────
 # "오늘 기준" 재료 갱신 한 줄 — ① DB 적재 → ② 가벼운 재료 → ③ 세션 캐시 · 원장 → ④ 판 + 검증 + 안 본 구간 → ⑤ 보고서.
 # 판 · 펀드 재현이 돌면 시작하지 않는다. 보고서 logs/t279/refresh/<END>/report.md · docs/status/research_refresh_latest.md

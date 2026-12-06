@@ -500,7 +500,9 @@ async def run_ranked_day(
         같은 받기로 메운다 — 받는 구간이 하루 길어질 뿐 요청 수는 같다.
         🔴 **부분 자료로 줄을 적지 않는다.** 한 종목이라도 못 받으면(재시도 뒤) 줄을 안 적는다 —
         순위 경계의 종목 하나가 빠져도 위 N 이 달라진다. 러너는 "모름" 으로 읽고 그 문을 선언한
-        다리의 신규 진입을 쉰다(규칙 #8 · #8-1). 다음 정시 점검이 다시 한다.
+        다리의 신규 진입을 쉰다(규칙 #8 · #8-1). 다음 정시 점검이 다시 한다. 첫 실패에서 받기를
+        멈춘다(T1222) — 남은 종목을 더 받아도 버릴 자료이고, 원천이 막힌 동안 수백 종목을 계속
+        두드리면 막힘이 길어진다(`failed` 는 그 한 종목 · 남은 수는 `reason` 에).
     """
     here = now.astimezone(UTC)
     midnight = here.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -533,15 +535,25 @@ async def run_ranked_day(
     window: dict[tuple[date, str], dict[str, Decimal]] = {}
     above: dict[tuple[date, str], dict[str, bool | None]] = {}
     failed = 0
-    for name in names:
+    left = 0
+    for k, name in enumerate(names):
         try:
             rows = await source.hourly_rows(name, start, end)
         except Exception as exc:
+            # 🔴 거기서 멈춘다(T1222) — 한 종목이라도 못 받으면 줄을 안 적으므로 남은 종목을 더
+            #    받아도 버릴 자료다. 원천이 막힌 동안 남은 수백 종목을 계속 두드리지 않는다.
             failed += 1
+            left = len(names) - k - 1
             _logger.warning(
-                "ranked_breadth_symbol_failed", payload={"symbol": name, "error": str(exc)[:120]}
+                "ranked_breadth_symbol_failed",
+                payload={
+                    "symbol": name,
+                    "error": str(exc)[:120],
+                    "status": getattr(exc, "status_code", None),
+                    "left": left,
+                },
             )
-            continue
+            break
         by_day = hourly_day_turnover(rows)
         for value_day, day_rules in todo.items():
             cut = datetime.combine(value_day, datetime.min.time(), tzinfo=UTC)
@@ -564,7 +576,10 @@ async def run_ranked_day(
             symbols=len(names),
             failed=failed,
             unlisted=unlisted,
-            reason="못 받은 종목이 있다 — 부분 자료로 줄을 안 적는다",
+            reason=(
+                "못 받은 종목이 있다 — 부분 자료로 줄을 안 적는다"
+                f"(거기서 멈춤 · 남은 {left} 종목은 안 물음)"
+            ),
         )
     listed = {name: day for name, day in listing.items() if day is not None}
     written: list[date] = []

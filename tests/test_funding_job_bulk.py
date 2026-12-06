@@ -266,14 +266,46 @@ class TestJobUsesTheBulkPath:
         _ref, on_time = _run(Exchange(_market()))
         assert store.data == on_time.data  # 늦게 찍혀도 정각에 찍힌 것과 같은 줄
 
-    def test_a_failed_bulk_call_falls_back_to_the_per_symbol_path(self) -> None:
+    @pytest.mark.parametrize("status", [None, 500, 429])
+    def test_a_failed_bulk_call_falls_back_to_the_per_symbol_path(self, status: int | None) -> None:
+        # 거절이 아닌 실패(시간 초과 · 서버 오류 · 한도)는 심볼별 길로 물러선다
         exchange = Exchange(_market())
-        exchange.bulk_error = BinanceApiError("403 <html>forbidden</html>", status_code=403)
+        exchange.bulk_error = BinanceApiError("bulk read failed", status_code=status)
         out, store = _run(exchange)
         _ref, want = _run(Exchange(_market()), bulk=False)
         assert (out.via, out.pages, out.action) == ("symbols", 0, "computed")
         assert store.data == want.data
         assert len(exchange.bulk_calls()) == 1 and len(exchange.symbol_calls()) == 9
+
+    @pytest.mark.parametrize("status", [403, 418])
+    def test_a_refused_bulk_call_does_not_fall_back(self, status: int) -> None:
+        # T1222 — 방화벽 · 차단이면 그 IP 가 막힌 것이다. 심볼별 길(같은 주소를 심볼 수만큼)로
+        #   물러서지 않고 그 돌림을 접는다 — 줄을 안 적고 못 받은 수 = 심볼 전부(경고가 남는다).
+        exchange = Exchange(_market())
+        exchange.bulk_error = BinanceApiError(
+            f"{status} <html>forbidden</html>", status_code=status
+        )
+        out, store = _run(exchange)
+        assert exchange.symbol_calls() == [] and len(exchange.bulk_calls()) == 1
+        assert (out.action, out.via, out.written, out.pages) == ("skipped", "bulk", 0, 0)
+        assert out.failed == out.symbols == 9 and str(status) in out.reason
+        assert store.data == {}
+        # 막힘이 풀린 다음 돌림은 전 종목 길로 그대로 받는다(남긴 상태가 없다)
+        exchange.bulk_error = None
+        again, _store = _run(exchange, store=store)
+        _ref, want = _run(Exchange(_market()))
+        assert (again.via, again.action, again.failed) == ("bulk", "computed", 0)
+        assert store.data == want.data and exchange.symbol_calls() == []
+
+    def test_a_bulk_read_refused_after_a_page_does_not_fall_back(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 첫 쪽은 받고 둘째 쪽부터 거절 — 받은 일부는 버리고, 심볼별 길도 안 부른다
+        monkeypatch.setattr(universe_source, "_FUNDING_PAGE", 11)
+        exchange = FailsAfterOnePage(_market())
+        out, store = _run(exchange)
+        assert len(exchange.bulk_calls()) == 2 and exchange.symbol_calls() == []
+        assert (out.action, out.via, out.failed) == ("skipped", "bulk", 9) and store.data == {}
 
     def test_a_short_bulk_answer_is_thrown_away_before_the_per_symbol_path(self) -> None:
         exchange = Exchange(_market())

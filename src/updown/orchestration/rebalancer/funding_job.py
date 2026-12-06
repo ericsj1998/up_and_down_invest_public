@@ -31,6 +31,13 @@
 넓혀 묻는다. 전 종목 길을 못 받거나(오류) 받은 종목 수가 앞 정산보다 눈에 띄게 모자라면 까닭을
 남기고 심볼별 길(위 다시 받기)로 물러선다. 어느 길로 받았는지는 결과 `via` 에 있다.
 
+🔴 **전 종목 길이 거절당하면 물러서지 않는다** (T1222 · 2026-12-07). 응답이 방화벽 403 · IP 차단
+418(`REFUSED_STATUSES`)이면 그 순간 이 IP 가 막힌 것이다 — 심볼별 길은 같은 주소를 심볼 수만큼
+(수백 번) 더 부르는 꼴이라 막힘을 다시 부르고, 같은 주소를 쓰는 다른 작업(시장 상태 발동 사건의
+펀딩 읽기)까지 그 정시에 못 받게 만든다. 그 돌림은 줄을 안 적고 접는다(못 받은 수 = 심볼 전부 ·
+경고) — 다음 정시 점검이 전 종목 길로 다시 받는다. 시간 초과 · 5xx · 모양 오류처럼 거절이 아닌
+실패는 지금처럼 심볼별 길로 물러선다.
+
 값 셈은 연구 표(T1059 표 스크립트)와 같다: 요율 x 격자 시간 ÷ 정산 간격 x 100 을
 부동소수로 셈하고 가운데값을 그 정확한 십진 표현으로 적는다. 정산 간격은 그 심볼의 앞 정산과의
 시간 차로 읽는다(간격이 바뀐 계약도 그 정산의 간격으로 맞춘다).
@@ -57,6 +64,7 @@ from updown.analysis.announcements import DEFAULT_CONFIG_PATH, AnnouncementConfi
 from updown.analysis.indicators.market_lock import floor_hours
 from updown.analysis.playbook.types import FundingRankRule, Playbook
 from updown.common.db.models.market import MarketFundingSettle
+from updown.common.http.outbound import REFUSED_STATUSES
 from updown.common.logging.setup import get_logger
 
 _logger = get_logger("orchestration.rebalancer.funding_job")
@@ -94,7 +102,7 @@ class FundingJobConfig:
         retry_budget_s: 한 돌림에서 못 받아 쉰 초의 합 상한 — 다음 쉼이 이를 넘기면 그 돌림을
             접는다(줄을 안 적고 다음 정시가 다시).
         bulk: 전 종목 길(심볼 없이 한 번에 · 정산 하나에 호출 두세 번)을 먼저 쓴다. 거짓이면
-            심볼별 길만 쓴다.
+            심볼별 길만 쓴다. 이 길이 거절(403 · 418)당한 돌림은 심볼별 길로 물러서지 않고 접는다.
         bulk_min_ratio: 전 종목 길로 받은 어느 정산의 종목 수가 바로 앞 정산의 이 비율 아래면
             그 길의 값을 버리고 심볼별 길로 다시 받는다(쪽이 빠져 조용히 모자란 값을 막는다).
     """
@@ -350,7 +358,8 @@ class FundingOutcome:
         rounds: 다시 받은 바퀴 수(첫 바퀴 빼고).
         waited_s: 못 받아 쉰 초의 합.
         via: 공개 API 를 어느 길로 받았나 — `bulk`(전 종목 한 번에) · `symbols`(심볼별) ·
-            빈 글(공개 API 에 안 물었다).
+            빈 글(공개 API 에 안 물었다). 전 종목 길이 거절당해 접은 돌림도 `bulk` 다(`failed` 가
+            심볼 전부 · `reason` 에 응답 상태).
         pages: 전 종목 길로 받은 쪽 수(= 호출 수). 그 길을 안 썼으면 0.
     """
 
@@ -679,7 +688,22 @@ async def run_funding_settles(
 
     # 전 종목 길 먼저(호출 몇 번) — 못 받거나 모자라면 심볼별 길로 물러선다(T1172).
     via, pages = "symbols", 0
-    bulk = await _fetch_bulk(source, symbols, start, end, cfg)
+    bulk, refused = await _fetch_bulk(source, symbols, start, end, cfg)
+    if refused is not None:
+        # 🔴 거절(방화벽 · 차단)이면 물러서지 않는다 — 심볼별 길은 막힌 주소를 심볼 수만큼 더
+        #    부르는 꼴이다(T1222 · 모듈 머리말). 줄을 안 적고 다음 정시가 전 종목 길로 다시 받는다.
+        return FundingOutcome(
+            market=market,
+            action="skipped" if not archived else "computed",
+            written=archived,
+            symbols=len(symbols),
+            failed=len(symbols),
+            reason=(
+                f"전 종목 길이 거절당했다(응답 {refused}) — 심볼별 길로 물러서지 않는다 · "
+                "다음 정시가 다시 받는다"
+            ),
+            via="bulk",
+        )
     if bulk is not None:
         for symbol in symbols:
             rows = bulk.rows_of(symbol)
@@ -802,7 +826,7 @@ async def _fetch_bulk(
     start: datetime,
     end: datetime,
     cfg: FundingJobConfig,
-) -> _Bulk | None:
+) -> tuple[_Bulk | None, int | None]:
     """전 종목 길로 창 전체를 받는다 — 못 쓰면 None(부르는 쪽이 심볼별 길로 물러선다).
 
     Args:
@@ -813,8 +837,10 @@ async def _fetch_bulk(
         cfg: 설정(`bulk` 가 거짓이면 이 길을 안 쓴다).
 
     Returns:
-        받은 줄. 설정이 껐거나 · 원천에 그 길이 없거나 · 받다가 실패했으면 None — 실패는 경고로
-        남긴다(형 · 상태 · `Retry-After` · 받은 쪽 수 · #8). 받은 일부는 쓰지 않는다.
+        `(받은 줄, 거절 상태)`. 받은 줄은 설정이 껐거나 · 원천에 그 길이 없거나 · 받다가 실패했으면
+        None — 실패는 경고로 남긴다(형 · 상태 · `Retry-After` · 받은 쪽 수 · 거절인지 · #8). 받은
+        일부는 쓰지 않는다. 거절 상태는 실패의 응답이 `REFUSED_STATUSES`(방화벽 403 · IP 차단
+        418)일 때 그 값, 아니면 None — 값이 있으면 부르는 쪽이 심볼별 길로 물러서지 않는다.
 
     Note:
         같은 심볼 · 같은 분의 줄이 둘이면 먼저 온 것만 든다(심볼별 길과 같다 · 시각 오름차순이라
@@ -822,7 +848,7 @@ async def _fetch_bulk(
     """
     pages = getattr(source, "funding_pages", None)
     if not cfg.bulk or not callable(pages):
-        return None
+        return None, None
     reader = cast(
         "Callable[[datetime, datetime], AsyncIterator[list[tuple[str, datetime, Decimal]]]]", pages
     )
@@ -845,16 +871,24 @@ async def _fetch_bulk(
                 out.rates[symbol].append(float(rate))
                 out.rows += 1
     except Exception as exc:
+        found = error_fields(exc)
+        status = found["status"]
+        refused = status if status in REFUSED_STATUSES else None
         _logger.warning(
             "funding_settle_bulk_failed",
-            payload={**error_fields(exc), "pages": out.pages, "rows": out.rows},
+            payload={
+                **found,
+                "pages": out.pages,
+                "rows": out.rows,
+                "refused": refused is not None,
+            },
         )
-        return None
+        return None, refused
     _logger.info(
         "funding_settle_bulk_fetched",
         payload={"pages": out.pages, "rows": out.rows, "symbols": len(out.times)},
     )
-    return out
+    return out, None
 
 
 async def _bulk_short(

@@ -245,6 +245,17 @@ class TestRankedJob:
         got = asyncio.run(run_ranked_day(store, src, (RULE,), now=NOW, cfg=RankedJobConfig()))
         assert got.action == "skipped" and got.failed == 1 and not store.rows
 
+    def test_the_fetch_stops_at_the_first_failed_symbol(self) -> None:
+        # T1222 — 한 종목이라도 못 받으면 줄을 안 적는다. 남은 종목을 더 받아도 버릴 자료이고
+        #   원천이 막힌 동안 수백 종목을 계속 두드리게 된다 → 거기서 멈춘다.
+        closes = {f"{c}USDT": _hours("30") for c in "ABCDEF"}
+        src = _Source(closes, fail="BUSDT")
+        store = _Store()
+        got = asyncio.run(run_ranked_day(store, src, (RULE,), now=NOW, cfg=RankedJobConfig()))
+        assert src.calls == 2  # AUSDT · BUSDT(실패) — 뒤 넷은 안 묻는다
+        assert got.action == "skipped" and got.failed == 1 and not store.rows
+        assert got.symbols == 6 and "남은 4 종목" in got.reason
+
     def test_right_after_midnight_waits(self) -> None:
         src = _Source({"AUSDT": _hours("30")})
         got = asyncio.run(

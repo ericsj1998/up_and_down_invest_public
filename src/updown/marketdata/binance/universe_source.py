@@ -20,6 +20,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
 
+from updown.common.http.outbound import REFUSED_STATUSES
 from updown.common.logging.setup import get_logger
 from updown.marketdata.binance.client import BinanceApiError, BinanceClient
 from updown.marketdata.ratelimit import peak_used_1m
@@ -229,7 +230,8 @@ class BinanceUniverseSource:
             client: 바이낸스 공개 클라이언트(실거래 주소 · 키 없음).
             pace_s: 호출 사이 최소 간격(초).
             pause_ratio: 분당 가중치가 한도의 이 비율을 넘으면 쉰다.
-            max_tries: 심볼 하나의 재시도 횟수(클라이언트 자체 재시도 위에).
+            max_tries: 심볼 하나의 재시도 횟수(클라이언트 자체 재시도 위에). 거절 상태
+                (`REFUSED_STATUSES` · 403 · 418)는 이 횟수와 무관하게 한 번만 보낸다.
         """
         self._client = client
         self._pace_s = pace_s
@@ -261,7 +263,11 @@ class BinanceUniverseSource:
                 #    다시 물어도 같은 답이라 재시도 안 함(실패로 세면 분기 스냅샷이 통째로 막힌다).
                 if exc.status_code == 400 and "-1122" in str(exc):
                     raise InvalidSymbolStatusError(f"{path} {params} — {exc}") from exc
-                if attempt == self._max_tries:
+                # 거절(방화벽 403 · IP 차단 418)은 다시 보내지 않는다 — 몇 초 뒤 같은 호출도 같은
+                #    답이고(실서버 실측: 403 뒤 몇 분은 첫 호출부터 403) 두드릴수록 막힘이 길어진다.
+                #    종목마다 도는 작업이 막힌 동안 종목 하나에 네 번씩 두드리던 것을 없앤다(T1222).
+                refused = exc.status_code in REFUSED_STATUSES
+                if attempt == self._max_tries or refused:
                     # 이유(상태 · 본문)를 앞에 둔다 — 기록이 글 앞부분만 남겨도 안 묻히게.
                     raise UniverseSourceError(
                         f"{path} — {exc} · 요청 {params}",
