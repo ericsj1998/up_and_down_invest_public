@@ -206,6 +206,16 @@ live-check: ## 라이브 점검 — 지금 · 최근 7일 · 신호 · 이유(�
 live-check-report: ## 라이브 점검 — 마지막 스냅샷으로 보고서만
 	uv run python scripts/research/live_check.py --days 7
 
+# ── 실계좌 맞대기 (live-parity · T1223 · 2026-12-07) ─────────────────────
+# "실계좌가 지금 매매법대로 도는가" — 같은 창을 지금 선언으로 재현(씨앗 0 · 1,000)해 실계좌 매매와 매매 단위로 짝짓고 까닭을 가른다.
+# 보고 첫 줄 = ⛔ 모름 · 결함 건수(0 이 아니면 눈에 띄게). 서버 읽기만 · 배포 · 서버 쓰기 없음 · .env 안 읽음.
+#   make live-parity                       최근 14 일 · logs/live_parity/<KST 날_시각>/report.md
+#   make live-parity DAYS=7 PULL=0         실계좌를 새로 받지 않고 받아 둔 스냅샷으로
+#   make live-parity OFFLINE=1             공개 자료를 새로 받지 않고 캐시로(바이낸스 안 부름)
+.PHONY: live-parity
+live-parity: ## 실계좌 맞대기 — 지금 매매법 재현 대 실계좌 매매 단위 · 까닭(모름 · 결함 지표 · logs/live_parity/)
+	bash scripts/research/live_parity/run.sh
+
 # ── 배포 뒤 점검 (post-deploy-check · T1222 · 2026-12-07) ─────────────────
 # 배포가 끝난 직후 한 번 · 발동 정시(:00)가 지난 뒤(:10 쯤) 한 번 더 — 서버 읽기만 · 한 장 · ⛔ 이 있으면 끝 값 1.
 #   make post-deploy-check      기대 버전 = 저장소 마지막 v<버전> 태그(ship.sh 가 배포 끝에 남긴 태그)
