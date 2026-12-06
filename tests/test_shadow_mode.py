@@ -182,6 +182,72 @@ class TestGateway:
                 ):
                     holders.append(str(path.relative_to(SRC)))
         assert holders == ["execution/gateway.py"]
+        # 다른 import 꼴(`import a.b.shadow_client` · `from a.b import shadow_client`)로도 못 쥔다.
+        named = sorted(
+            str(path.relative_to(SRC))
+            for path in SRC.rglob("*.py")
+            if "ShadowTradeClient" in path.read_text(encoding="utf-8")
+        )
+        assert named == ["execution/gateway.py", "marketdata/gate/shadow_client.py"]
+
+    @pytest.mark.usefixtures("shadow_env")
+    def test_testnet_keys_do_not_open_a_testnet_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """테스트넷 키가 환경에 있어도 그림자의 주문 어댑터는 쓰기 거부 하나다."""
+        from updown.common.domain.instrument import Market
+        from updown.marketdata.provider import MarketDataProvider
+
+        for name in ("GATE_TESTNET_API_KEY", "GATE_TESTNET_API_SECRET"):
+            monkeypatch.setenv(name, "x")
+        called: list[str] = []
+
+        def other_builder(_quotes: object) -> None:
+            called.append("testnet 또는 실계좌")
+
+        monkeypatch.setattr(gateway, "paper_adapter", other_builder)
+        monkeypatch.setattr(gateway, "live_adapter", other_builder)
+        adapter: Any = gateway.order_adapter(
+            MarketDataProvider().adapter_for(Market.GATE), user_id="u"
+        )
+        assert isinstance(adapter._trade, ShadowTradeClient)
+        assert called == []
+
+    @pytest.mark.usefixtures("shadow_env")
+    def test_non_gate_quotes_get_no_adapter_in_shadow(self) -> None:
+        """그림자는 Gate 만 맞댄다 — 다른 거래소 조회 어댑터로는 주문 어댑터가 안 만들어진다."""
+        with pytest.raises(TypeError):
+            gateway.order_adapter(object(), user_id="u")
+
+    @pytest.mark.usefixtures("shadow_env")
+    def test_engine_leg_adapter_is_the_local_sim_in_shadow(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """엔진 다리의 주문 어댑터는 그림자에서 로컬 모의다(실계좌 문이 닫혀 있다)."""
+        made: list[str] = []
+
+        def order(*_args: object, **_kwargs: object) -> None:
+            made.append("order")
+
+        def sim(*_args: object, **_kwargs: object) -> None:
+            made.append("sim")
+
+        monkeypatch.setattr(gateway, "order_adapter", order)
+        monkeypatch.setattr(gateway, "sim_adapter", sim)
+        gateway.engine_order_adapter(object(), user_id="u", sim_state=tmp_path / "sim.json")
+        assert made == ["sim"]
+
+    def test_testnet_and_live_builders_are_called_only_inside_the_gateway(self) -> None:
+        """테스트넷 · 실계좌 어댑터를 만드는 함수는 게이트 안에서만 불린다."""
+        callers: list[str] = []
+        for path in SRC.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+                if name in ("paper_adapter", "live_adapter", "shadow_adapter"):
+                    callers.append(str(path.relative_to(SRC)))
+        assert set(callers) == {"execution/gateway.py"}
 
 
 # ── 3. 클라이언트 ────────────────────────────────────────────────────
