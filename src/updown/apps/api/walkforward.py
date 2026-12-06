@@ -52,6 +52,7 @@ from updown.analysis.playbook.select import (
     default_playbook,
     load_playbooks,
     parse_block,
+    unguarded_stale_legs,
 )
 from updown.analysis.playbook.types import Playbook
 from updown.analysis.structures.box_range import SPAN_COVER
@@ -916,6 +917,43 @@ def _gate_softened(symbol: str, gate: str, why: str) -> None:
     )
 
 
+def _note_unguarded_stale_legs(symbol: str, books: Sequence[Playbook]) -> None:
+    """판이 걷는 축보다 신호 TF 가 긴 다리가 신선도를 안 밝혔으면 오류로 남긴다 (T1224).
+
+    Args:
+        symbol: 종목.
+        books: 판에 실은 매매법들(첫 자리가 걷는 축).
+
+    Note:
+        선언 파일은 로드 때 이미 막혔다(`stale_signal_gaps` · 기동 실패). 여기는 펀드 저장본 순서 ·
+        DB 선언으로 뜬 판의 남은 틈이다. 판은 띄운다 — 그 종목 포지션 관리(손절 · 청산)를 막지
+        않는다(절대 규칙 #8-1). 검사 자체가 실패해도 판 시작을 막지 않고 경고만 남긴다.
+    """
+    try:
+        axis = board_axis(books)
+        unfresh = unguarded_stale_legs(books, axis)
+    except Exception as exc:  # 기록용 검사 — 판 시작을 막지 않는다(#8-1)
+        _logger.warning(
+            "live_start_stale_signal_check_failed",
+            payload={"symbol": symbol, "error": f"{type(exc).__name__}: {exc}"[:160]},
+        )
+        return
+    if not unfresh:
+        return
+    _logger.error(
+        "live_start_stale_signal_unguarded",
+        payload={
+            "symbol": symbol,
+            "axis": axis.value,
+            "legs": [item.playbook_id for item in unfresh],
+            "note": (
+                "신호 TF 가 판 축보다 긴데 신선도 선언이 없다 — "
+                "같은 닫힌 신호 봉을 걸음마다 다시 본다"
+            ),
+        },
+    )
+
+
 def _hold_all(session: Session, held: Sequence[TradeRecord]) -> list[TradeRecord]:
     """되살린 판의 **열린 기록 전부**를 세션 보유로 넣는다 (T852 S2).
 
@@ -1134,6 +1172,7 @@ async def _live_start(
     # ⭐ T253 — 판 시작의 브로커 요청 수를 세고 상한(`RUN_START_REQUEST_CAP`)을 건다. 세는
     #    것은 캐시 **안쪽** 어댑터(폴링 브로커)뿐이고 웹소켓 거래소는 None 으로 남는다.
     counter = quotes.inner if isinstance(quotes, StoredCandles) else quotes
+    _note_unguarded_stale_legs(symbol, books)  # T1224 — 판은 띄운다(기록만)
     try:
         feed, _used = await seed_within_budget(
             quotes,

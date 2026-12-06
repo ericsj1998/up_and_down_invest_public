@@ -2602,6 +2602,14 @@ class Playbook:
     """`fresh_close_hours` 의 분 단위 — 15 분 신호 TF 처럼 시간 단위가 너무 큰 축(T973).
 
     둘 다 있으면 분이 이긴다. ⛔ None 이면 동결이다 (§5.6.2)."""
+    fresh_close_off: str | None = None
+    """신선도 문을 **일부러 두지 않는다**는 선언 + 그 까닭(T1224) — 동작은 문 없음(None)과 같다.
+
+    걷는 축보다 긴 신호 TF 로 판에 실릴 수 있는 다리는 `fresh_close_hours` ·
+    `fresh_close_minutes` · 이 값 가운데 하나를 **반드시** 적는다(선언 로드 검사
+    `stale_signal_gaps`). 세 칸이 다 비면 그 다리는 같은 신호 봉을 걸음마다 다시 판정해 늦게
+    들거나 손절 뒤 다시 든다 — 그 사실을 사람이 알고 고른 것인지 선언만 보고는 가릴 수 없어서
+    칸을 따로 둔다. 문 값과 같이 적으면 설정 오류다."""
     entry_limit: EntryLimit | None = None
     """다리의 신규 진입 수 상한(452차) — 펀드 문이 센다.
 

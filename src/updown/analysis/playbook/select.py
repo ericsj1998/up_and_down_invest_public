@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -79,6 +79,7 @@ from updown.common.domain.evidence import Family, Grade
 from updown.common.domain.instrument import Market, MarketGroup, Timeframe
 from updown.common.domain.reports import TrendDirection
 from updown.common.logging.setup import get_logger
+from updown.marketdata.ingest.timeframes import interval
 
 _logger = get_logger(__name__)
 DEFAULT_CONFIG_PATH = plugins.DEFAULT_PLAYBOOKS
@@ -1388,6 +1389,34 @@ def _positive_decimal(body: Mapping[str, object], key: str, name: str) -> Decima
     return value
 
 
+def _fresh_close_off(body: Mapping[str, object], name: str) -> str | None:
+    """`fresh_close_off` — 신선도 문을 일부러 안 둔다는 선언과 그 까닭 (T1224).
+
+    Args:
+        body: 매매법 선언 전체(문 값과 같이 적혔는지 본다).
+        name: 오류 문구용 이름.
+
+    Returns:
+        까닭 글(앞뒤 공백을 뗀 것). 없으면 None.
+
+    Raises:
+        PlaybookConfigError: 글이 아니거나 비었거나 · 문 값(`fresh_close_hours` ·
+            `fresh_close_minutes`)과 같이 적힌 경우 — 문을 두면서 끈다고 적으면 어느 쪽이 뜻인지
+            선언만 보고 가릴 수 없다.
+    """
+    raw = body.get("fresh_close_off")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise PlaybookConfigError(f"{name}.fresh_close_off {raw!r} — 까닭을 글로 적는다")
+    if body.get("fresh_close_hours") is not None or body.get("fresh_close_minutes") is not None:
+        raise PlaybookConfigError(
+            f"{name}.fresh_close_off — 신선도 문 값(fresh_close_hours · fresh_close_minutes)과 "
+            "같이 적을 수 없다(문을 두든 끄든 하나만)"
+        )
+    return raw.strip()
+
+
 def _atr_trail_exit(body: Mapping[str, object], name: str) -> AtrTrailExit | None:
     """`trail_exit_atr_long: {timeframe, period, mult}` 한 줄 (T973).
 
@@ -1760,6 +1789,7 @@ def _parse_declared(declared: object) -> list[Playbook]:
                     fresh_close_minutes=_positive_int(
                         body, "fresh_close_minutes", f"playbooks.{name}"
                     ),
+                    fresh_close_off=_fresh_close_off(body, f"playbooks.{name}"),
                     entry_limit=(
                         None
                         if body.get("entry_limit") is None
@@ -1882,6 +1912,134 @@ def _parse_declared(declared: object) -> list[Playbook]:
     return out
 
 
+@dataclass(frozen=True, slots=True)
+class StaleSignalGap:
+    """신호 TF 보다 빨리 걷는 판에 실릴 수 있는데 신선도를 밝히지 않은 묶음 구성원 하나 (T1224).
+
+    Attributes:
+        bundle: 묶음 id.
+        leg: 구성원 매매법 id.
+        signal_frame: 그 다리의 신호 TF.
+        fastest_axis: 그 다리가 실릴 수 있는 판 가운데 가장 빨리 걷는 축.
+    """
+
+    bundle: str
+    leg: str
+    signal_frame: Timeframe
+    fastest_axis: Timeframe
+
+
+def fresh_close_status(book: Playbook) -> str | None:
+    """다리가 신선도를 어떻게 밝혔나 — `hours` · `minutes` · `off` · 안 밝힘(None) (T1224).
+
+    Args:
+        book: 매매법.
+
+    Returns:
+        밝힌 꼴. 셋 다 비었으면 None.
+    """
+    if book.fresh_close_minutes is not None:
+        return "minutes"
+    if book.fresh_close_hours is not None:
+        return "hours"
+    if book.fresh_close_off is not None:
+        return "off"
+    return None
+
+
+def _proposes(book: Playbook) -> bool:
+    """세션이 걸음마다 후보를 물을 다리인가 — 엔진 다리 · 셋업 없는 판은 후보를 안 낸다."""
+    return book.engine is None and bool(book.setups)
+
+
+def stale_signal_gaps(books: Sequence[Playbook]) -> tuple[StaleSignalGap, ...]:
+    """묶음마다 **더 빨리 걷는 판에 실릴 수 있는데** 신선도를 안 밝힌 구성원 (T1224 · 순수).
+
+    Args:
+        books: 선언 전부(묶음과 그 구성원이 같이 들어 있어야 한다).
+
+    Returns:
+        빈 틈들(묶음 순서 · 구성원 순서). 없으면 빈 튜플.
+
+    Note:
+        🔴 왜: 판은 그 종목을 가진 **첫 구성원의 축**으로 걷는다(`walkforward.session.board_axis`).
+        묶음에서 앞에 더 짧은 축 다리가 있으면 뒤 다리는 자기 신호 TF 보다 빨리 걷는 판에 실릴 수
+        있고, 그 판은 걸음마다 **같은 닫힌 신호 봉**을 다시 판정한다 — 자리가 늦게 비면 늦은 값에
+        들고, 손절 뒤 다음 걸음에 같은 신호로 다시 든다. 이 틈을 다리마다 사건이 난 뒤 한 줄씩
+        막아 왔다(일봉 다리 · 4H 다리 둘). 그래서 선언을 읽을 때 **전부** 밝히게 한다 —
+        `fresh_close_hours` · `fresh_close_minutes`(문 값) 또는 `fresh_close_off`(문 없음 + 까닭).
+
+        가장 빠른 축 = 묶음에서 그 다리와 그 앞 구성원의 축 가운데 가장 짧은 것(종목 소속은 분기마다
+        바뀌므로 겹칠 수 있다고 본다 · 보수적). 대체된 묶음(`superseded_by`)은 돌지 않아 안 본다.
+        후보를 안 내는 다리(엔진 다리 · 셋업 없음)는 뺀다.
+    """
+    by_id = {book.playbook_id: book for book in books}
+    out: list[StaleSignalGap] = []
+    for wrap in books:
+        if not wrap.bundle or wrap.superseded_by is not None:
+            continue
+        fastest: Timeframe | None = None
+        for name in wrap.bundle:
+            member = by_id.get(name)
+            if member is None:
+                continue  # 없는 구성원은 판을 띄울 때 따로 터진다(`start_books` 404)
+            frame = member.timeframe
+            if fastest is None or interval(frame) < interval(fastest):
+                fastest = frame
+            if (
+                interval(frame) > interval(fastest)
+                and _proposes(member)
+                and fresh_close_status(member) is None
+            ):
+                out.append(StaleSignalGap(wrap.playbook_id, member.playbook_id, frame, fastest))
+    return tuple(out)
+
+
+def unguarded_stale_legs(books: Sequence[Playbook], axis: Timeframe) -> tuple[Playbook, ...]:
+    """`axis` 로 걷는 판에서 신호 TF 가 더 길고 신선도를 안 밝힌 다리 (T1224 · 순수).
+
+    Args:
+        books: 그 판에 실은 매매법들.
+        axis: 그 판이 걷는 축(`board_axis`).
+
+    Returns:
+        그런 다리들(받은 순서). 없으면 빈 튜플.
+
+    Note:
+        선언 로드 검사(`stale_signal_gaps`)는 묶음 순서로 본다. 실제 판은 펀드 저장본 순서 ·
+        DB 에 저장한 선언 · 연구의 바꿔 끼운 선언으로도 뜨므로, 판을 띄우는 자리에서 이 함수로
+        한 번 더 본다.
+    """
+    return tuple(
+        book
+        for book in books
+        if interval(book.timeframe) > interval(axis)
+        and _proposes(book)
+        and fresh_close_status(book) is None
+    )
+
+
+def _require_fresh_status(books: Sequence[Playbook]) -> None:
+    """선언 파일의 묶음 구성원이 신선도를 다 밝혔나 — 아니면 터뜨린다 (T1224 · 절대 규칙 #8).
+
+    Raises:
+        PlaybookConfigError: 밝히지 않은 구성원이 하나라도 있는 경우(전부 적는다).
+    """
+    gaps = stale_signal_gaps(books)
+    if not gaps:
+        return
+    lines = " · ".join(
+        f"{gap.bundle}/{gap.leg}(신호 {gap.signal_frame.value} · "
+        f"판 축 {gap.fastest_axis.value} 까지)"
+        for gap in gaps
+    )
+    raise PlaybookConfigError(
+        "더 빨리 걷는 판에 실릴 수 있는 다리가 신선도를 밝히지 않았다 — "
+        "fresh_close_hours · fresh_close_minutes 또는 fresh_close_off(까닭) 가운데 하나를 적는다: "
+        + lines
+    )
+
+
 _FileSig = tuple[tuple[str, int, int], ...]
 """파일 묶음의 서명 — (경로, mtime_ns, size) 튜플들."""
 
@@ -1920,7 +2078,8 @@ def _load_files_cached(files: Sequence[Path]) -> tuple[list[Playbook], dict[str,
         (플레이북 목록 사본, id → 파일). 목록은 새 리스트라 부르는 쪽이 덧붙여도 캐시가 안 바뀐다.
 
     Raises:
-        PlaybookConfigError: 파일이 없거나 값이 잘못되거나 같은 id 가 두 파일에 있는 경우 —
+        PlaybookConfigError: 파일이 없거나 값이 잘못되거나 같은 id 가 두 파일에 있거나 · 묶음
+            구성원이 더 빨리 걷는 판에 실릴 수 있는데 신선도를 안 밝힌 경우(T1224) —
             실패는 캐시하지 않는다(다음 호출이 다시 읽는다 · 조용한 실패 금지).
     """
     key = tuple(str(target) for target in files)
@@ -1939,6 +2098,8 @@ def _load_files_cached(files: Sequence[Path]) -> tuple[list[Playbook], dict[str,
                 )
             seen[book.playbook_id] = target
             out.append(book)
+    # T1224 — 묶음 구성원의 신선도 선언 검사. 실패는 캐시하지 않는다(위 Raises).
+    _require_fresh_status(out)
     _FILE_CACHE[key] = (signature, tuple(out), dict(seen))
     _logger.info(
         "playbook_files_parsed",

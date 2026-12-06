@@ -437,7 +437,8 @@ class BlockedCandidate:
             `spinning` · `short_blocked` · `gate:<사유>`(펀드 문) · `hold:<사유>`(진입 보류 —
             `entry_hold`) · 규칙 문은 깔때기 칸 이름 그대로(`gate:bar_tilt` · `gate:sma_tilt` ·
             `gate:ref_regime_tilt` · `gate:ref_dist_tilt` · `gate:ref_vol_off` ·
-            `gate:fresh_close` · `vol_unknown`) · `stop_past_liq`(손절이 청산 밖 · T826 7 ②).
+            `gate:fresh_close` · `vol_unknown`) · `stop_past_liq`(손절이 청산 밖 · T826 7 ②) ·
+            `shadowed_by_first`(같은 걸음 앞 후보에 가려 시도조차 안 됨 · T1224).
         entry: 계획 진입가. 모르면 None.
         stop: 계획 손절가. 계산 전에 막혔으면 None.
         exposure: 그 자리에 쓰려던 노출(명목/증거금). 크기를 재기 전에 막혔으면 None.
@@ -2706,9 +2707,15 @@ class Session:
             book: 후보를 낸 매매법(`timeframe` = 신호 TF).
 
         Returns:
-            들어도 되면 참. 선언이 없으면 늘 참(동결 · §5.6.2).
+            들어도 되면 참. 선언이 없으면 늘 참(동결 · §5.6.2) — `fresh_close_off`
+            (일부러 안 둠)도 같다.
 
         Note:
+            🔴 T1224 — 걷는 축보다 긴 신호 TF 로 판에 실릴 수 있는 묶음 구성원은 선언을 읽을 때
+            값 또는 `fresh_close_off`(까닭)를 **반드시** 적는다(빠지면 로드 실패 ·
+            `analysis.playbook.select.stale_signal_gaps`). 다리마다 사건이 난 뒤 한 줄씩 붙이던
+            문(일봉 · 4H 다리 둘)을 빠뜨릴 수 없게 했다.
+
             커서(= 마지막 마감 봉의 다음 시작) - 신호 TF 봉 경계 < N 시간. 일봉이면 UTC 00:00 뒤
             첫 N 시간이다 — 재현(`t370_fund_replay --dchA`)이 1H 걸음에서 커서 00:00 만 들인 것과
             같은 뜻이고, 라이브 5분 걸음은 00:00 ~ 00:55 커서가 든다.
@@ -6655,6 +6662,12 @@ class Session:
         if bar is None:
             return None
         chosen = open_to_entry[0]
+        # T1224(T1185 A) — 한 걸음에 후보 하나만 시도한다. 뒤 후보는 앞 후보가 문에 막혀도
+        #    이 걸음에 시도되지 않으므로(후보 차례 = 축 이름 차례 · 같은 축은 묶음 차례) 무엇이
+        #    가려졌는지 남긴다 — 가려진 횟수를 세야 "첫 후보만" 규칙의 값을 잴 수 있다.
+        #    읽기만 한다(진입 여부 · 크기 그대로).
+        for item in open_to_entry[1:]:
+            self._note_proposal_blocked("shadowed_by_first", item)
         setup = chosen.setup
         # 🔴 **귀속은 후보를 낸 플레이북이다** (T42 ③). 세션 대표(`self.playbook`)로
         #    적으면 세트의 62건이 전부 첫 플레이북으로 찍혀 도구별 손익을 못 가른다.
