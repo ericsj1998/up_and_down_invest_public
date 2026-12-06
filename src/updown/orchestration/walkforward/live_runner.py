@@ -1740,6 +1740,17 @@ MISMATCH_CONFIRM_S = float(os.environ.get("LIVE_MISMATCH_CONFIRM_S", str(SHARE_F
 간격(`PROBE_TICK` 60 초)보다 짧아 평소 확진(점검 두 바퀴)은 늦어지지 않는다.
 환경변수 `LIVE_MISMATCH_CONFIRM_S` 로 바꾼다.
 """
+STALE_READ_WINDOW_S = float(os.environ.get("LIVE_STALE_READ_WINDOW_S", "120"))
+"""우리 이름의 청산 체결 뒤 **이 초 안에서만** "조회가 늦다" 로 보고 이어받기를 미룬다(T1225).
+
+독립 검토 보완(12-07): 예전엔 쌍둥이 기록 창(`ADOPT_STOP_LOOKBACK` 48 시간) 내내 봐줘서, 그
+사이 같은 방향 · 같은 크기의 진짜 고아가 생기면 끝내 이어받지 않았다(손절이 안 섬).
+
+값의 근거(추론 · 실측 둘): 체결 뒤 조회 지연 실측 0.7 초(12-01 SOL) · 1 초(11-17 SUI) — 그
+100 배 넘게. 이어받기는 `ADOPT_RETRY_S`(60 초)마다 다시 묻고 감사 확진은 `MISMATCH_CONFIRM_S`
+(30 초) 뒤라, 120 초면 늦은 조회를 두 번 다시 봐준 뒤 진짜 고아를 이어받는다. 계좌 대조의
+반영 중 유예(`FLIGHT_GRACE_S` 60 초)의 두 배. 환경변수 `LIVE_STALE_READ_WINDOW_S` 로 바꾼다.
+"""
 
 
 def foreign_stop_ids(stops: Sequence[dict[str, str]], key: str) -> list[str]:
@@ -3419,16 +3430,75 @@ class LiveRunner:
             return item
         return None
 
-    async def _read_lags_own_close(self, size: Decimal) -> bool:
-        """이 포지션 조회가 **우리가 이미 닫은 계약**을 아직 보여 주는가 (T1225).
+    async def _own_close_of(self, size: Decimal) -> tuple[TradeRecord | None, int, float | None]:
+        """원장이 최근 닫은 같은 포지션(쌍둥이)과 **그것을 닫은 우리 이름 체결** (T1225).
 
         Args:
             size: 거래소 포지션 크기(부호 = 방향).
 
         Returns:
+            (쌍둥이 기록 · 그 기록의 우리 이름 청산 · 목표 체결 계약 합 · 그 체결 가운데 가장 늦은
+            끝난 시각(epoch 초)). 쌍둥이가 없거나 끝난 주문을 못 읽으면 체결 합 0 · 시각 None.
+            세어진 체결 가운데 하나라도 끝난 시각을 못 읽으면 시각은 None(모름 — 면제하지 않는다).
+
+        Note:
+            쌍둥이는 `_false_close_twin`(같은 방향 · 같은 계약 수 · `ADOPT_STOP_LOOKBACK` 48 시간)
+            이다. 이 창은 손절 계획을 되찾는 창이지 "늦은 조회" 를 봐주는 창이 아니다 — 그 판정은
+            체결 시각으로 따로 한다(`_read_lags_own_close` · 독립 검토 보완).
+        """
+        twin = self._false_close_twin(size)
+        if twin is None:
+            return None, 0, None
+        try:
+            rows = await self._recent_rows(fresh=True)
+        except Exception:
+            return twin, 0, None
+        closed = 0
+        last: float | None = None
+        known = True
+        for row in rows:
+            if not row.get("fill_price"):
+                continue
+            if not names_exit_of(str(row.get("text", "")), twin.trade_id):
+                continue
+            if not closes_side(row, twin.direction):
+                continue
+            try:
+                got = abs(int(Decimal(str(row.get("size") or 0)))) - abs(
+                    int(Decimal(str(row.get("left") or 0)))
+                )
+            except Exception:
+                continue
+            if got <= 0:
+                continue
+            closed += got
+            try:
+                when = float(str(row.get("finish_time") or ""))
+            except (TypeError, ValueError):
+                known = False
+                continue
+            if when <= 0:
+                known = False
+                continue
+            last = when if last is None else max(last, when)
+        return twin, closed, (last if known else None)
+
+    def _read_lags_own_close(
+        self, size: Decimal, twin: TradeRecord | None, closed: int, last: float | None
+    ) -> bool:
+        """이 포지션 조회가 **우리가 방금 닫은 계약**을 아직 보여 주는가 (T1225).
+
+        Args:
+            size: 거래소 포지션 크기(부호 = 방향).
+            twin: `_own_close_of` 의 쌍둥이 기록.
+            closed: 그 기록의 우리 이름 청산 · 목표 체결 계약 합.
+            last: 그 체결 가운데 가장 늦은 끝난 시각(epoch 초) · 모르면 None.
+
+        Returns:
             참이면 조회가 늦은 것이다 — 이어받지 않고 다음에 다시 묻는다(`ADOPT_RETRY_S`).
-            원장이 최근 닫은 같은 방향 · 같은 크기 기록(`_false_close_twin`)이 없거나 · 끝난
-            주문을 못 읽거나 · 우리 이름의 청산 체결이 그 기록을 다 닫지 않았으면 거짓(예전 길).
+            쌍둥이가 없거나 · 우리 이름의 청산 체결이 그 기록을 다 닫지 않았거나(남을 수 있는 크기
+            이하) · **그 체결이 `STALE_READ_WINDOW_S` 보다 오래됐거나 · 시각을 모르면** 거짓
+            (예전 길 = 이어받는다).
 
         Note:
             🔴 2026-12-01 18:00 UTC 실계좌 SOL(사건 기록 T1225): 신호 청산 시장가 9 계약이
@@ -3445,32 +3515,36 @@ class LiveRunner:
             10-23 SUSHI(T599)처럼 원장이 늦은 0 을 믿고 **주문 없이** 닫은 거짓 청산은 이름
             있는 청산 체결이 없으므로 여기서 걸리지 않는다 — 그 이어받기는 예전처럼 돈다.
 
-            ⛔ 못 읽으면 막지 않는다(규칙 #8-1 — 이어받기는 손절을 세우는 쪽이다).
+            🔴 독립 검토 보완(12-07): 봐주는 것은 **그 체결 뒤 `STALE_READ_WINDOW_S` 안**뿐이다.
+            예전엔 쌍둥이 창(48 시간) 내내 봐줘서, 우리 청산 뒤 48 시간 안에 같은 방향 · 같은
+            크기의 **진짜 고아**가 생기면 끝내 이어받지 않았다(손절을 세우는 길이 막힘). 창을
+            넘겨서도 보이면 진짜 고아로 이어받는다 — 그때도 진짜 청산 줄은 취소하지 않는다
+            (`_cancel_false_close` 의 `closed_by_name`). 시각을 모르면 봐주지 않는다(규칙 #8-1 —
+            이어받기는 손절을 세우는 쪽이다). 시계 어긋남(거래소 시각이 조금 앞섬)은 창 안이면
+            같은 "방금" 으로 본다.
+
+            ⛔ 못 읽으면 막지 않는다(`_own_close_of` 가 체결 합 0 을 낸다).
         """
-        twin = self._false_close_twin(size)
-        if twin is None:
-            return False
-        try:
-            rows = await self._recent_rows(fresh=True)
-        except Exception:
-            return False
-        closed = 0
-        for row in rows:
-            if not row.get("fill_price"):
-                continue
-            if not names_exit_of(str(row.get("text", "")), twin.trade_id):
-                continue
-            if not closes_side(row, twin.direction):
-                continue
-            with contextlib.suppress(Exception):
-                closed += abs(int(Decimal(str(row.get("size") or 0)))) - abs(
-                    int(Decimal(str(row.get("left") or 0)))
-                )
-        if closed <= 0:
+        if twin is None or closed <= 0:
             return False
         whole = int(twin.contracts) + int(twin.add_contracts)
         room = max(0, whole - closed)
         if int(abs(size)) <= room:
+            return False
+        age = None if last is None else time.time() - last
+        if age is None or abs(age) > STALE_READ_WINDOW_S:
+            self._log.warning(
+                "live_adopt_after_own_close",
+                payload={
+                    "trade_id": twin.trade_id,
+                    "on_exchange": str(size),
+                    "closed_by_name": closed,
+                    "close_age_s": None if age is None else round(age, 1),
+                    "window_s": STALE_READ_WINDOW_S,
+                    "note": "우리 이름의 청산이 그 기록을 닫은 지 오래됐거나 시각을 모른다 — "
+                    "늦은 조회로 봐주지 않고 진짜 고아로 이어받는다(그 청산 줄은 그대로 둔다)",
+                },
+            )
             return False
         self._log.warning(
             "live_adopt_stale_read",
@@ -3479,18 +3553,24 @@ class LiveRunner:
                 "on_exchange": str(size),
                 "closed_by_name": closed,
                 "whole": whole,
-                "note": "원장이 닫은 기록을 우리 이름의 청산 체결이 이미 닫았다 — 포지션 조회가 "
+                "close_age_s": round(age, 1),
+                "note": "원장이 닫은 기록을 우리 이름의 청산 체결이 방금 닫았다 — 포지션 조회가 "
                 "늦은 것이다. 이어받지 않고 다음에 다시 묻는다",
             },
         )
         return True
 
-    def _cancel_false_close(self, size: Decimal, adopted_id: str) -> None:
+    def _cancel_false_close(
+        self, size: Decimal, adopted_id: str, *, closed_by_name: int = 0
+    ) -> None:
         """이어받은 포지션을 원장이 먼저 닫아 둔 **거짓 청산 줄을 취소로 바꾼다** (T606 ③).
 
         Args:
             size: 거래소 포지션 크기(부호 = 방향).
             adopted_id: 방금 이어받은 기록의 id — 그 줄은 건드리지 않는다.
+            closed_by_name: 그 쌍둥이 기록을 닫은 **우리 이름의 청산 · 목표 체결** 계약 합
+                (`_own_close_of`). 0 보다 크면 거래소가 그 포지션을 실제로 닫은 것이다 — "닫은 적이
+                없다" 는 전제가 거짓이므로 **취소하지 않는다**(T1225 · 독립 검토 보완).
 
         Note:
             🔴 10-23 SUSHI: 진입 0.5 초 뒤 거래소 0 을 잘못 읽어 원장이 손절(-0.01)로 닫았고(T599
@@ -3504,6 +3584,18 @@ class LiveRunner:
         """
         twin = self._false_close_twin(size)
         if twin is None or twin.trade_id == adopted_id:
+            return
+        if closed_by_name > 0:
+            self._log.warning(
+                "live_false_close_kept",
+                payload={
+                    "trade_id": twin.trade_id,
+                    "closed_by_name": closed_by_name,
+                    "adopted": adopted_id,
+                    "note": "우리 이름의 체결이 그 기록을 실제로 닫았다 — 진짜 청산 줄이라 "
+                    "취소하지 않는다. 이어받은 포지션은 그 뒤에 생긴 다른 포지션이다",
+                },
+            )
             return
         self._session.ledger.replace(
             twin.closed(
@@ -3585,7 +3677,8 @@ class LiveRunner:
         # 🔴 T1225 — 원장이 방금 닫은 그 포지션을 **우리 이름의 청산 체결이 이미 다 닫았는데**
         #    조회가 옛 값을 보여 주는 것이면 고아가 아니다(2026-12-01 SOL). 이어받으면 진짜 청산
         #    줄을 거짓 청산으로 취소하고(아래 `_cancel_false_close`) 없는 포지션을 원장에 연다.
-        if await self._read_lags_own_close(size):
+        twin, closed_by_name, last_close = await self._own_close_of(size)
+        if self._read_lags_own_close(size, twin, closed_by_name, last_close):
             return False
 
         trigger = next(
@@ -3737,7 +3830,8 @@ class LiveRunner:
         self._session.ledger.add(record)
         self._session.adopt(record)
         # ⭐ T606 ③ — 이 포지션을 원장이 먼저 닫아 둔 줄이 있으면(T599 거짓 청산) 취소로 바꾼다.
-        self._cancel_false_close(size, trade_id)
+        #    T1225 — 우리 이름의 체결이 그 줄을 실제로 닫았으면 진짜 청산이다 — 그대로 둔다.
+        self._cancel_false_close(size, trade_id, closed_by_name=closed_by_name)
         # 🔴 **이어받은 기록에 진입 주문을 보내지 않는다** (2026-09-30 실계좌 사고 · T332 후속).
         #    `_place()` 는 "열림 · 아직 안 보낸 · 체결 기록 없는" 원장 기록을 새 계획으로 보고
         #    진입을 보낸다. 되살린 기록은 `_revived_open` 으로 비켜 가지만 **입양 기록은 그 목록에

@@ -15,8 +15,10 @@
    그 종목은 오류 등급으로 진입이 막힌다(속성 시험).
 2. 계좌 대조 발견은 **그 발견의 등급대로** 로그에 찍힌다(반영 중 = 경고).
 3. 러너 감사의 "두 번 연속" 은 **독립된 두 관측**이다 — 1 초 안에 겹친 감사 둘은 하나로 센다.
-4. 이어받기는 **우리 이름의 청산 체결이 이미 닫은 포지션**을 되읽지 않는다(늦은 조회) — 진짜
-   청산 줄을 취소하지 않는다. 주문 없이 원장이 닫은 거짓 청산(T599)은 예전처럼 이어받는다.
+4. 이어받기는 **우리 이름의 청산 체결이 방금 닫은 포지션**을 되읽지 않는다(늦은 조회 · 그 체결
+   뒤 `STALE_READ_WINDOW_S` 안에서만) — 창 밖에서도 보이면 진짜 고아로 이어받고 손절을 세운다.
+   어느 쪽이든 우리 이름의 체결이 닫은 진짜 청산 줄은 취소하지 않는다. 주문 없이 원장이 닫은
+   거짓 청산(T599)은 예전처럼 이어받고 취소한다(독립 검토 보완 12-07).
 5. 이어받기가 끝나면 **그 자리에서 손절이 덮는다** — 다음 걸음을 기다리지 않는다.
 6. 이어받기 · 늦은 조회 · 이름 있는 체결이 어떤 조합으로 와도: 이름 있는 청산이 다 닫은 기록은
    취소되지 않고, 원장에 열린 기록이 생기면 거래소 손절이 그 크기를 덮는다(속성 시험).
@@ -26,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -291,9 +294,13 @@ def _closed_share(
 
 
 def _close_fill(
-    filled: int, *, size: int | None = None, trade8: str = "03f06a90"
+    filled: int,
+    *,
+    size: int | None = None,
+    trade8: str = "03f06a90",
+    ago: float | None = 0.7,
 ) -> dict[str, str]:
-    """우리 이름의 시장가 청산 체결 한 줄(롱을 닫는 매도)."""
+    """우리 이름의 시장가 청산 체결 한 줄(롱을 닫는 매도) — `ago` 초 전에 끝남(None = 시각 없음)."""
     asked = size if size is not None else filled
     return {
         "text": f"t-c705e1-{trade8}-cl-0",
@@ -301,7 +308,18 @@ def _close_fill(
         "left": str(-(asked - filled)),
         "fill_price": "73.08",
         "finish_as": "filled" if filled == asked else "cancelled",
+        "finish_time": "" if ago is None else str(time.time() - ago),
     }
+
+
+OLD = lr.STALE_READ_WINDOW_S + 60.0
+"""늦은 조회로 봐주는 창을 넘긴 체결의 나이(초)."""
+
+
+async def _lags(made: Any, size: int) -> bool:
+    """이어받기와 같은 순서로 판정한다 — 쌍둥이 · 이름 있는 체결을 읽고 → 늦은 조회인가."""
+    twin, closed, last = await made._own_close_of(Decimal(size))
+    return bool(made._read_lags_own_close(Decimal(size), twin, closed, last))
 
 
 def _sol_runner(recent: list[dict[str, str]], *, held: int = 9) -> tuple[Any, FakeSession]:
@@ -338,9 +356,47 @@ async def test_a_false_close_without_our_close_order_is_still_adopted() -> None:
 async def test_a_partly_closed_read_that_shows_more_than_can_remain_is_stale() -> None:
     """우리 청산이 4 를 닫았는데 조회가 9 — 남을 수 있는 것은 5 뿐이다."""
     made, session = _sol_runner([_close_fill(4, size=9)])
-    assert await made._read_lags_own_close(Decimal(9)) is True
+    assert await _lags(made, 9) is True
     assert await made.adopt() is False
     assert session.ledger.records[0].outcome is Outcome.SIGNAL_EXIT
+
+
+# ── 4-1. 독립 검토 보완 — 늦은 조회로 봐주는 것은 그 체결 뒤 짧은 창 안뿐 ────────────
+
+
+@pytest.mark.asyncio
+async def test_after_the_window_a_same_size_position_is_a_real_orphan() -> None:
+    """🔴 예전엔 쌍둥이 창 48 시간 내내 봐줘 진짜 고아를 끝내 안 받았다(손절이 안 섬)."""
+    made, session = _sol_runner([_close_fill(9, ago=OLD)])
+    assert await _lags(made, 9) is False
+    assert await made.adopt() is True, "창을 넘겨서도 보이면 진짜 고아다 — 이어받는다"
+    assert session.ledger.records[0].outcome is Outcome.SIGNAL_EXIT, (
+        "우리 이름의 체결이 닫은 진짜 청산 줄은 취소하지 않는다"
+    )
+    assert any(r.outcome is Outcome.OPEN for r in session.ledger.records)
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_close_time_is_not_excused() -> None:
+    """시각을 못 읽으면 봐주지 않는다(이어받기가 손절을 세우는 쪽) — 그래도 청산 줄은 그대로."""
+    made, session = _sol_runner([_close_fill(9, ago=None)])
+    assert await _lags(made, 9) is False
+    assert await made.adopt() is True
+    assert session.ledger.records[0].outcome is Outcome.SIGNAL_EXIT
+
+
+@pytest.mark.asyncio
+async def test_a_slightly_ahead_exchange_clock_is_still_just_now() -> None:
+    """거래소 시각이 몇 초 앞서도(시계 어긋남) 창 안이면 같은 "방금" 이다."""
+    made, _session = _sol_runner([_close_fill(9, ago=-3.0)])
+    assert await _lags(made, 9) is True
+
+
+@pytest.mark.asyncio
+async def test_the_window_is_counted_from_the_latest_named_fill() -> None:
+    """나눠 체결됐으면 가장 늦은 체결부터 잰다 — 옛 조각 때문에 방금 닫은 것을 놓치지 않는다."""
+    made, _session = _sol_runner([_close_fill(5, ago=OLD), _close_fill(4, ago=1.0)])
+    assert await _lags(made, 9) is True
 
 
 @pytest.mark.asyncio
@@ -355,7 +411,7 @@ async def test_someone_elses_close_is_not_our_evidence() -> None:
     }
     other = _close_fill(9, trade8="aaaabbbb")
     made, _session = _sol_runner([entry_fill, other])
-    assert await made._read_lags_own_close(Decimal(9)) is False
+    assert await _lags(made, 9) is False
 
 
 @pytest.mark.asyncio
@@ -367,7 +423,7 @@ async def test_an_unreadable_history_does_not_block_adoption() -> None:
         raise RuntimeError("timeout")
 
     made._orders.recent_orders = broken  # type: ignore[attr-defined]
-    assert await made._read_lags_own_close(Decimal(9)) is False
+    assert await _lags(made, 9) is False
 
 
 # ── 5. 이어받은 그 자리에서 손절이 덮는다 ────────────────────────────────────────
@@ -489,50 +545,78 @@ def test_a_failed_guard_after_adoption_is_loud_not_fatal(monkeypatch: pytest.Mon
     assert any(r.outcome is Outcome.OPEN for r in run._session.ledger.records)
 
 
+def test_a_real_orphan_after_our_old_close_is_adopted_and_covered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """독립 검토 보완 — 우리 청산이 창 밖이면 같은 크기 포지션은 진짜 고아: 이어받고 손절을 세운다.
+
+    그 기록의 청산은 우리 이름의 체결이 실제로 낸 것이라 취소하지 않는다.
+    """
+    monkeypatch.setattr(lr, "ADOPT_RETRY_S", 0.0)
+    run, exch, gone = _orphan_case(contracts=4)
+    exch.history = [_close_fill(4, trade8=gone.trade_id[:8], ago=OLD)]
+    asyncio.run(run._retry_adopt())
+    held = [r for r in run._session.ledger.records if r.outcome is Outcome.OPEN]
+    assert len(held) == 1
+    assert order_key(held[0].trade_id, "stop_loss", 0, RUN) in exch.stops
+    now = next(r for r in run._session.ledger.records if r.trade_id == gone.trade_id)
+    assert now.outcome is Outcome.SIGNAL_EXIT
+
+
 # ── 6. 속성: 늦은 조회 · 이름 있는 체결 · 손절 유무가 어떤 조합으로 와도 ─────────────
 
 
 def test_property_adoption_never_cancels_a_named_close_and_always_covers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """속성(씨앗 고정 · 400 경우):
+    """속성(씨앗 고정 · 800 경우 · 독립 검토 보완으로 "창 안 · 밖" 과 "진짜 고아" 갈래를 더함):
 
-    - 우리 이름의 청산 체결이 그 기록을 다 닫았으면 이어받기가 그 줄을 **취소하지 않는다**.
-    - 이어받기가 원장에 열린 기록을 만들었으면 거래소 손절이 **그 크기를 덮는다**.
-    - 이름 있는 청산이 없고(주문 없이 닫은 거짓 청산) 조회가 정확하면 예전처럼 이어받는다.
+    - 우리 이름의 청산 체결이 그 기록을 (일부라도) 닫았으면 그 줄은 **취소되지 않는다**.
+    - 원장에 열린 기록이 생기면 거래소 손절이 **그 크기를 덮는다**.
+    - 그 체결이 창(`STALE_READ_WINDOW_S`) 안이면 같은 크기로 보이는 포지션은 **미룬다**(늦은 조회).
+    - 창 밖이거나 시각을 모르는데 같은 크기 포지션이 정말 있으면 **이어받고 손절을 세운다**.
+    - 이름 있는 청산이 없으면(주문 없이 닫은 거짓 청산) 예전처럼 이어받고 그 줄을 취소한다.
     """
     monkeypatch.setattr(lr, "ADOPT_RETRY_S", 0.0)
     rng = random.Random(20261201)
-    for case in range(400):
+    for case in range(800):
         n = rng.randint(1, 40)
         run, exch, gone = _orphan_case(contracts=n)
         closed_by_us = rng.choice([0, 0, n, n, rng.randint(1, n)])
+        age = rng.choice([0.7, 5.0, OLD, None])
+        recent = age is not None and age <= lr.STALE_READ_WINDOW_S
+        # 우리 청산 뒤 같은 방향 · 같은 크기 포지션이 거래소에 정말 생겼나(진짜 고아)
+        real_orphan = rng.random() < 0.5
         rows: list[dict[str, str]] = []
         left = closed_by_us
         while left > 0:
             part = rng.randint(1, left)
-            rows.append(_close_fill(part, trade8=gone.trade_id[:8]))
+            rows.append(_close_fill(part, trade8=gone.trade_id[:8], ago=age))
             left -= part
         rng.shuffle(rows)
         exch.history = rows
-        # 거래소 실제 크기 = 원래 n - 우리가 닫은 만큼 · 조회는 옛 값을 0 ~ 3 번 더 보일 수 있다
-        exch.size = n - closed_by_us
+        # 거래소 실제 크기 · 조회는 옛 값(n)을 0 ~ 3 번 더 보일 수 있다
+        exch.size = n if real_orphan else n - closed_by_us
         exch.lag = [n] * rng.randint(0, 3)
         for _ in range(rng.randint(1, 4)):
             asyncio.run(run._retry_adopt())
         now = next(r for r in run._session.ledger.records if r.trade_id == gone.trade_id)
         opened = [r for r in run._session.ledger.records if r.outcome is Outcome.OPEN]
-        if closed_by_us == n:
-            assert now.outcome is Outcome.SIGNAL_EXIT, f"#{case} 이름 있는 청산 줄이 취소됐다"
-            assert not opened, f"#{case} 이미 닫은 포지션을 원장에 열었다"
+        tag = f"#{case} n={n} 닫음={closed_by_us} 나이={age} 진짜={real_orphan}"
+        if closed_by_us > 0:
+            assert now.outcome is Outcome.SIGNAL_EXIT, f"{tag} 이름 있는 청산 줄이 취소됐다"
         for rec in opened:
             stop = exch.stops.get(order_key(rec.trade_id, "stop_loss", 0, RUN))
             assert stop is not None and stop[1] == rec.contracts, (
-                f"#{case} 열린 기록 {rec.contracts} 을 손절이 못 덮는다"
+                f"{tag} 열린 기록 {rec.contracts} 을 손절이 못 덮는다"
             )
+        if closed_by_us == n and recent:
+            assert not opened, f"{tag} 창 안의 같은 크기는 늦은 조회로 미룬다"
+        if closed_by_us > 0 and not recent and real_orphan:
+            assert opened, f"{tag} 창 밖 진짜 고아를 끝내 안 받았다(손절이 안 섬)"
         if closed_by_us == 0:
             # 늦은 조회도 옛 값 = 지금 값(n)이다 — 주문 없이 닫힌 거짓 청산이므로 예전처럼 받는다
-            assert opened and now.outcome is Outcome.CANCELLED, f"#{case} 거짓 청산을 못 받았다"
+            assert opened and now.outcome is Outcome.CANCELLED, f"{tag} 거짓 청산을 못 받았다"
 
 
 def test_ghost_and_orphan_codes_keep_their_meaning() -> None:
