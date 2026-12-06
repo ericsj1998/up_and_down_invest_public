@@ -292,6 +292,39 @@ def sim_adapter(
     )
 
 
+def shadow_adapter(quotes: object, state_path: Path) -> BrokerAdapter:
+    """배포 전 **그림자 판**의 주문 어댑터 — 거래소에 아무것도 쓰지 않는다 (T1180).
+
+    Args:
+        quotes: 공개 조회 어댑터(`GateAdapter`).
+        state_path: 그림자 상태 파일(실계좌 스냅샷에서 심은 계좌 총액 · 포지션).
+
+    Returns:
+        `GatePaperAdapter` — 밑의 클라이언트가 `ShadowTradeClient`(계좌 쪽 GET 은 상태
+        파일 · 공개 GET 은 서명 없이 실계좌 공개 API · 쓰기는 언제나 예외).
+
+    Raises:
+        LiveOrderBlockedError: `APP_ENV=live` 다 — 그림자는 실계좌 프로세스에서 만들지 않는다.
+        TypeError: Gate 조회 어댑터가 아니다(그림자는 Gate 실계좌 펀드를 맞대는 도구).
+
+    Note:
+        🔴 자격증명을 읽지 않는다. 테스트넷에도 보내지 않는다(테스트넷 계정 하나에
+        관리자 하나 규칙).
+    """
+    from updown.common.config import load_settings
+    from updown.execution.gate_paper import GatePaperAdapter
+    from updown.marketdata.gate.adapter import GateAdapter
+    from updown.marketdata.gate.shadow_client import ShadowTradeClient
+
+    if load_settings().app_env is AppEnv.LIVE:
+        raise LiveOrderBlockedError(
+            "그림자 어댑터는 APP_ENV=live 프로세스에서 만들지 않는다 (T1180)"
+        )
+    if not isinstance(quotes, GateAdapter):
+        raise TypeError(f"그림자는 Gate 만 맞댄다 — 받은 것: {type(quotes).__name__}")
+    return GatePaperAdapter(ShadowTradeClient(state_path), quotes)
+
+
 class LiveCredentialsError(OrderGatewayError):
     """실계좌 자격증명이 없다 — 빈 키로 서명하지 않는다 (절대 규칙 #8)."""
 
@@ -394,6 +427,18 @@ def order_adapter(quotes: object, *, user_id: str) -> BrokerAdapter:
 
     settings = load_settings()
     env = settings.app_env
+    # 🔴 T1180 — 그림자 모드는 어느 거래소 · 어느 사용자든 쓰기 거부 어댑터 하나다. 설정
+    #    검증이 이미 실계좌 환경 · 스위치 · 키와 같이 뜨는 것을 막았다
+    #    (`Settings._shadow_never_holds_order_keys`).
+    if settings.shadow_mode:
+        if settings.shadow_state_path is None:  # pragma: no cover — 설정 검증이 먼저 막는다
+            raise OrderGatewayError("그림자 상태 파일이 없다 (SHADOW_STATE_PATH)")
+        shadow_key = ("shadow", False, type(quotes).__name__)
+        found = _ORDER_ADAPTERS.get(shadow_key)
+        if found is None:
+            found = shadow_adapter(quotes, settings.shadow_state_path)
+            _ORDER_ADAPTERS[shadow_key] = found
+        return found
     # T240 — 주식은 자기 스위치를 본다. 코인 LIVE_ORDERS=1 인 실계좌 서버에서도 주식 판은
     #   STOCK_LIVE_ORDERS 가 꺼져 있으면 페이퍼다 (측정이 먼저 · G1 뒤 실주문).
     switch = settings.stock_live_orders if isinstance(quotes, TossAdapter) else settings.live_orders

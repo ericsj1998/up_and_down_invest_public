@@ -2147,6 +2147,10 @@ class LiveRunner:
         ⚠️ **시계로 재지 않는다.** *"몇 초 지났으면"* 은 근거 없는 상수이고, 느린 날에는
         거짓 경보가 그대로 난다. 기준은 시간이 아니라 **기회**다.
         """
+        self.shadow = False
+        """배포 전 그림자 판인가(T1180) — 참이면 처음부터 관찰 전용이고 막힌 후보 · 냈을
+        진입을 자기 DB · 사건으로 남긴다. 띄우는 쪽(`apps/api/walkforward._live_start`)이
+        세운다."""
         self.observe_only = False
         """**주문을 한 건도 안 낸다** — 판정만 돌린다 (2026-08-19 · 토큰화 주식).
 
@@ -2580,7 +2584,10 @@ class LiveRunner:
             행동이 없다(규칙 #8-1 분류는 보류 쪽 그대로). 그러나 조용히 삼키지 않는다(규칙 #8):
             경고를 남기고 다음 걸음에 남은 것부터 다시 적는다. 순환 창이 넘쳐 잃은 것도 센다.
         """
-        if self._store is None or self.observe_only:
+        # 🔴 T1180 — 그림자 판은 관찰 전용이어도 막힌 후보를 **자기 DB** 에 적는다(맞대기
+        #    보고의 재료 · 실계좌 DB 가 아니다). 비상 관찰 전용(배율 못 맞춤)은 예전처럼 안
+        #    적는다.
+        if self._store is None or (self.observe_only and not self.shadow):
             return
         fresh = self._session.blocked_since(self._blocked_noted)
         if not fresh:
@@ -8805,6 +8812,41 @@ class LiveRunner:
             },
         )
 
+    def _note_shadow_entries(self) -> None:
+        """그림자 판(T1180)이 **냈을** 진입을 한 번씩 사건으로 남긴다 — 주문은 안 낸다.
+
+        Note:
+            맞대기 보고(`scripts/ops/shadow_report.py`)가 같은 판정 봉의 실계좌 진입
+            (`trades.tsv`)과 견준다. 값은 원장 기록 그대로 옮긴다(바꾸지 않는다 · 절대
+            규칙 #4).
+        """
+        noted = self.__dict__.setdefault("_shadow_noted", set())
+        # 이어받은 보유(되살린 기록 `_revived_open` · 입양 기록 `placed[..].status == adopted`)는
+        # 그림자가 낸 진입이 아니다(첫 실전 12-05: BTC 입양이 냈을 진입으로 섞임).
+        revived: frozenset[str] = getattr(self, "_revived_open", frozenset())
+        placed: dict[str, dict[str, str]] = getattr(self, "placed", {})
+        inherited = set(revived) | {k for k, v in placed.items() if v.get("status") == "adopted"}
+        for item in self._session.ledger.records:
+            if item.outcome is not Outcome.OPEN or item.trade_id in noted:
+                continue
+            if item.trade_id in inherited:
+                noted.add(item.trade_id)
+                continue
+            noted.add(item.trade_id)
+            self._log.info(
+                "shadow_paper_entry",
+                payload={
+                    "trade_id": item.trade_id,
+                    "leg": item.playbook,
+                    "direction": str(getattr(item.direction, "value", item.direction)),
+                    "placed_at": item.placed_at.isoformat(),
+                    "entry": str(item.entry),
+                    "stop": str(item.planned_stop),
+                    "target": str(item.planned_target),
+                    "note": "그림자 판 — 주문은 안 냈다",
+                },
+            )
+
     async def _place(self) -> None:
         """새로 생긴 계획을 주문으로 보낸다.
 
@@ -8832,6 +8874,10 @@ class LiveRunner:
         """
         if self.observe_only:
             # ⛔ 관찰 전용이다 — 주문 경로를 통째로 건너뛴다.
+            # 🔴 T1180 — 그림자 판은 "냈을 진입" 을 사건으로 남긴다(맞대기 보고가 실계좌
+            #    진입과 견준다).
+            if self.shadow:
+                self._note_shadow_entries()
             return
         # T293 — 펀드가 붙었으면, 기다리느라 미뤄 둔 겹침 검사를 이제 맞는 분모로 잰다.
         await self._recheck_stacked()

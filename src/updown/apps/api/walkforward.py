@@ -1750,7 +1750,11 @@ async def _live_start(
         #    화면 배너에도 까닭이 뜬다(조용히 닫혀 있지 않게).
         runner.dry = {"why": depth.why}
     # ⛔ 주문 경로에 계약이 없으면 **한 건도 안 낸다.** 그 사실은 화면이 말한다.
-    runner.observe_only = watching
+    # 🔴 T1180 — 그림자 모드는 처음부터 모든 판이 관찰 전용이다(판정 · 후보 · 막힌 이유는
+    #    다 돌고 주문은 안 낸다). 어댑터도 쓰기를 거부하지만(`gateway.shadow_adapter`) 판이
+    #    먼저 안 부른다.
+    runner.shadow = load_app_settings().shadow_mode
+    runner.observe_only = watching or runner.shadow
     # 🔴 **조용히 지우는 것과 조용히 넘어가는 것은 다르다** (규칙 #8). 묻지 않기로 한
     #    대신 무엇을 치웠는지는 판 상세에 남긴다 — 사람이 나중에 *"내 손절 어디 갔지"*
     #    라고 물을 때 답이 화면에 있어야 한다.
@@ -2962,7 +2966,9 @@ async def autostart_live() -> str | None:
     # ⚠️ 주문 경로 자격증명이 하나도 없으면 되살릴 수 없다. 🔴 2026-09-06 까지는 **Gate 키
     #    하나**만 봤다 — 로컬 api 에서 Gate 키를 빼자(S7) 바이낸스 판 여섯이 통째로 관리 밖에
     #    놓였다. 거래소별 실패는 아래 루프가 판마다 따로 적는다(#8-1).
-    if not any(
+    # 🔴 T1180 — 그림자 모드는 키 없이 되살린다(주문 어댑터 = 쓰기 거부 그림자 어댑터 ·
+    #    판은 관찰 전용).
+    if not load_app_settings().shadow_mode and not any(
         os.environ.get(name, "").strip()
         for name in ("GATE_TESTNET_API_KEY", "BINANCE_TESTNET_API_KEY")
     ):

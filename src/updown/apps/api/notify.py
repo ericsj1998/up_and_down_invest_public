@@ -274,7 +274,15 @@ async def push(note: Note, *, only: str | None = None) -> dict[str, Any]:
 
     Returns:
         `{sent, removed, failed}`.
+
+    Note:
+        🔴 그림자 모드(T1180)에서는 아무 데도 안 보낸다 — 그림자 알림을 실계좌 일로 오인하지 않게.
     """
+    from updown.common.config import shadow_flag
+
+    if shadow_flag():
+        _logger.info("notify_shadow_muted", payload={"kind": note.kind, "title": note.title[:60]})
+        return {"sent": 0, "removed": 0, "failed": 0, "shadow": True}
     subs = [s for s in _read_subs() if only is None or s.get("endpoint") == only]
     if not subs:
         return {"sent": 0, "removed": 0, "failed": 0}

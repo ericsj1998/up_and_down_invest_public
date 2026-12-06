@@ -11,6 +11,7 @@
 "조용히 잘 돌아가는" 것이 최악의 결과다.
 """
 
+import os
 from enum import StrEnum
 from pathlib import Path
 from typing import Self
@@ -111,6 +112,8 @@ _OPTIONAL_FIELDS: tuple[str, ...] = (
     # 주요 일정 달력 (T276) — 자리만 잡힌 키는 없는 것 · 없으면 달력이 이유와 함께 빈 칸
     "fred_api_key",
     "finnhub_api_key",
+    # 그림자 상태 파일(T1180) — 자리만 잡힌 키는 없는 것(그림자 검증이 "없음" 으로 막는다)
+    "shadow_state_path",
 )
 
 
@@ -244,6 +247,15 @@ class Settings(BaseSettings):
     켜져 있어도 토스 실주문 어댑터는 아직 없다(Secret·인증서 미수령 · G1 뒤) — 켜면 주식 판은
     페이퍼로 떨어지지 않고 **예외**다 (`execution/gateway.live_adapter`).
     """
+
+    shadow_mode: bool = False
+    """배포 전 그림자 단계(`SHADOW_MODE=1` · T1180) — 모든 판이 관찰 전용으로 뜨고 주문
+    어댑터는 쓰기를 거부하는 그림자 클라이언트를 쓴다. 실계좌 환경 · 실주문 스위치 · 거래소
+    키와 같이 뜨지 않는다(`_shadow_never_holds_order_keys`)."""
+
+    shadow_state_path: Path | None = None
+    """그림자 상태 파일(`SHADOW_STATE_PATH` · 계좌 총액 · 포지션) — 실계좌 스냅샷에서
+    `scripts/ops/shadow_seed.py` 가 심는다."""
 
     run_start_request_cap: int = 300
     """판 시작 한 번의 브로커 요청 상한 (`RUN_START_REQUEST_CAP` · T253). 0 이면 무제한.
@@ -382,6 +394,41 @@ class Settings(BaseSettings):
             )
         return self
 
+    @model_validator(mode="after")
+    def _shadow_never_holds_order_keys(self) -> Self:
+        """그림자 모드는 실계좌 환경 · 실주문 스위치 · 거래소 키와 같이 뜨지 않는다 (T1180).
+
+        Returns:
+            검증을 통과한 자기 자신.
+
+        Raises:
+            ConfigurationError: 그림자 모드인데 `APP_ENV=live` · `LIVE_ORDERS` · Gate 실계좌
+                키 · 상태 파일 없음 가운데 하나라도 맞는 경우.
+
+        Note:
+            이중 잠금의 한 층이다 — 프로세스가 뜨는 순간 막는다. 다른 층은 주문 어댑터
+            (`execution/gateway.shadow_adapter` · 쓰기 거부 클라이언트)와 관찰 전용 판이다.
+            테스트넷 키(`GATE_TESTNET_*` · 이 설정 밖 환경변수)는 시작 검사 스크립트
+            (`scripts/ops/shadow_guard.py`)가 본다.
+        """
+        if not self.shadow_mode:
+            return self
+        wrong: list[str] = []
+        if self.app_env is AppEnv.LIVE:
+            wrong.append("APP_ENV=live")
+        if self.live_orders or self.stock_live_orders:
+            wrong.append("LIVE_ORDERS / STOCK_LIVE_ORDERS")
+        if self.gate_api_key is not None or self.gate_api_secret is not None:
+            wrong.append("GATE_API_KEY / GATE_API_SECRET")
+        if self.shadow_state_path is None:
+            wrong.append("SHADOW_STATE_PATH 없음")
+        if wrong:
+            raise ConfigurationError(
+                f"그림자 모드(SHADOW_MODE=1)가 함께 뜰 수 없는 설정이다: {', '.join(wrong)} — "
+                "그림자는 키 없이 관찰만 한다(T1180)"
+            )
+        return self
+
     @property
     def is_live(self) -> bool:
         """Live 환경인가."""
@@ -508,6 +555,26 @@ class Settings(BaseSettings):
             cert_path=cert_path,
             cert_key_path=cert_key_path,
         )
+
+
+SHADOW_FLAG = "SHADOW_MODE"
+"""그림자 판 스위치 환경변수 이름(T1180) — `Settings.shadow_mode` 와 같은 값."""
+
+_TRUTHY = frozenset({"1", "true", "yes", "on", "y", "t"})
+
+
+def shadow_flag() -> bool:
+    """그림자 모드 스위치가 켜져 있나 — 설정 전체를 검증하지 않고 이름 하나만 본다.
+
+    Returns:
+        `SHADOW_MODE` 가 참 값이면 참.
+
+    Note:
+        알림처럼 설정 없이도 불리는 길(시험 · 보조 스크립트)이 "그림자면 끈다" 만 알면 될 때 쓴다.
+        그림자 프로세스 자체는 기동 때 `load_settings()` 가 잠금까지 검증한다
+        (`Settings._shadow_never_holds_order_keys`).
+    """
+    return os.environ.get(SHADOW_FLAG, "").strip().lower() in _TRUTHY
 
 
 def load_settings() -> Settings:

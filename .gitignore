@@ -105,10 +105,15 @@ results/
 logs_demo/
 !.env.demo.example
 
+# T1180 그림자 판(배포 전 · 관찰 전용) — 상태 · 산출물 · 보고는 커밋하지 않는다. 예시 env 만(키 칸 없음).
+logs_shadow/
+!.env.shadow.example
+
 # ── 퍼블릭 저장소 점검 (2026-09-06) — 자격증명·주소·백업은 어떤 이름이든 막는다 ──
 *.env
 !.env.example
 !.env.demo.example
+!.env.shadow.example
 host.env
 scripts/ops/host.env
 id_rsa*
