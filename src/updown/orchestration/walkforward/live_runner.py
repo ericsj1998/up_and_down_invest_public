@@ -1726,6 +1726,20 @@ ADOPT_STOP_LOOKBACK = timedelta(hours=48)
 """거래소에 손절이 없는 포지션을 이어받을 때 원장의 마지막 계획을 믿는 시간 창."""
 ADOPT_RETRY_S = 60.0
 """고아 포지션(이어받기 거부 · 원장 없는 보유)을 다시 이어받아 보는 간격(초)."""
+MISMATCH_CONFIRM_S = float(os.environ.get("LIVE_MISMATCH_CONFIRM_S", str(SHARE_FRESH_S)))
+"""감사가 본 "원장 ≠ 거래소" 갈림을 **다음 한 번으로 셀 수 있는** 최소 간격(초) — T1225.
+
+🔴 2026-12-01 18:00 UTC 실계좌 SOL: 우리 신호 청산(시장가 9 계약)이 응답으로
+"체결 · 남은 0" 을 받은 0.7 초 뒤에도 포지션 조회는 옛 값(9)을 돌려줬다. 걸음 안의
+감사와 점검 루프의 감사(자물쇠 밖)가 0.6 초 간격으로 그 **같은 늦은 값**을 두 번 읽어
+"두 번 연속" 이 됐고, 이어받기가 이미 닫은 포지션을 되읽어 진짜 청산 줄을 취소로
+바꿨다. 횟수로만 세면 한 지연을 두 번 읽은 것이 독립된 두 관측이 된다.
+
+값의 근거(추론 · 실측 하나): 체결 뒤 조회 지연 실측 0.7 초 이상(위) · 1 초(11-17 SUI).
+주문 뒤 조회를 그대로 안 믿는 시간(`SHARE_FRESH_S` 30 초)과 같게 둔다. 점검 루프
+간격(`PROBE_TICK` 60 초)보다 짧아 평소 확진(점검 두 바퀴)은 늦어지지 않는다.
+환경변수 `LIVE_MISMATCH_CONFIRM_S` 로 바꾼다.
+"""
 
 
 def foreign_stop_ids(stops: Sequence[dict[str, str]], key: str) -> list[str]:
@@ -3405,6 +3419,72 @@ class LiveRunner:
             return item
         return None
 
+    async def _read_lags_own_close(self, size: Decimal) -> bool:
+        """이 포지션 조회가 **우리가 이미 닫은 계약**을 아직 보여 주는가 (T1225).
+
+        Args:
+            size: 거래소 포지션 크기(부호 = 방향).
+
+        Returns:
+            참이면 조회가 늦은 것이다 — 이어받지 않고 다음에 다시 묻는다(`ADOPT_RETRY_S`).
+            원장이 최근 닫은 같은 방향 · 같은 크기 기록(`_false_close_twin`)이 없거나 · 끝난
+            주문을 못 읽거나 · 우리 이름의 청산 체결이 그 기록을 다 닫지 않았으면 거짓(예전 길).
+
+        Note:
+            🔴 2026-12-01 18:00 UTC 실계좌 SOL(사건 기록 T1225): 신호 청산 시장가 9 계약이
+            응답으로 "체결 · 남은 0 · 73.08" 을 받았는데 0.7 초 뒤 포지션 조회가 옛 값 9 를
+            돌려줬다. 이어받기가 그 9 를 되읽어 ① 진짜 청산 줄(시스템 매매 · 손익 -5.94)을
+            "거래소는 닫은 적이 없다" 며 취소로 바꾸고 ② 손절 없는 보유 기록을 2 분 동안 열었다가
+            "거래소가 먼저 닫았다 — 손절" 로 닫았다. 돈은 한 번만 셌지만 결말 · 주인이 바뀌었다.
+
+            거짓 청산 취소(T606 ③)의 전제는 "거래소는 이 포지션을 닫은 적이 없다" 이다. 그
+            전제를 **이름 있는 체결로 확인한다** — 우리 청산 · 목표 주문(`names_exit_of`)이 그
+            기록의 계약을 채운 만큼은 거래소에 더 없다. 조회가 그보다 많이 보이면 늦은 조회다
+            (포지션 `update_id` 비교는 어댑터가 그 칸을 안 실어 아직 못 쓴다 · T852 E2).
+
+            10-23 SUSHI(T599)처럼 원장이 늦은 0 을 믿고 **주문 없이** 닫은 거짓 청산은 이름
+            있는 청산 체결이 없으므로 여기서 걸리지 않는다 — 그 이어받기는 예전처럼 돈다.
+
+            ⛔ 못 읽으면 막지 않는다(규칙 #8-1 — 이어받기는 손절을 세우는 쪽이다).
+        """
+        twin = self._false_close_twin(size)
+        if twin is None:
+            return False
+        try:
+            rows = await self._recent_rows(fresh=True)
+        except Exception:
+            return False
+        closed = 0
+        for row in rows:
+            if not row.get("fill_price"):
+                continue
+            if not names_exit_of(str(row.get("text", "")), twin.trade_id):
+                continue
+            if not closes_side(row, twin.direction):
+                continue
+            with contextlib.suppress(Exception):
+                closed += abs(int(Decimal(str(row.get("size") or 0)))) - abs(
+                    int(Decimal(str(row.get("left") or 0)))
+                )
+        if closed <= 0:
+            return False
+        whole = int(twin.contracts) + int(twin.add_contracts)
+        room = max(0, whole - closed)
+        if int(abs(size)) <= room:
+            return False
+        self._log.warning(
+            "live_adopt_stale_read",
+            payload={
+                "trade_id": twin.trade_id,
+                "on_exchange": str(size),
+                "closed_by_name": closed,
+                "whole": whole,
+                "note": "원장이 닫은 기록을 우리 이름의 청산 체결이 이미 닫았다 — 포지션 조회가 "
+                "늦은 것이다. 이어받지 않고 다음에 다시 묻는다",
+            },
+        )
+        return True
+
     def _cancel_false_close(self, size: Decimal, adopted_id: str) -> None:
         """이어받은 포지션을 원장이 먼저 닫아 둔 **거짓 청산 줄을 취소로 바꾼다** (T606 ③).
 
@@ -3500,6 +3580,12 @@ class LiveRunner:
                 orders = await self._orders.open_orders(self.instrument)
         except Exception as exc:
             self._log.warning("live_adopt_unreadable", payload={"error": str(exc)[:140]})
+            return False
+
+        # 🔴 T1225 — 원장이 방금 닫은 그 포지션을 **우리 이름의 청산 체결이 이미 다 닫았는데**
+        #    조회가 옛 값을 보여 주는 것이면 고아가 아니다(2026-12-01 SOL). 이어받으면 진짜 청산
+        #    줄을 거짓 청산으로 취소하고(아래 `_cancel_false_close`) 없는 포지션을 원장에 연다.
+        if await self._read_lags_own_close(size):
             return False
 
         trigger = next(
@@ -3769,6 +3855,8 @@ class LiveRunner:
         async with self._stepping:
             self._adopt_refused = None
             ok = await self.adopt()
+            if ok:
+                await self._guard_adopted()  # T1225 — 이어받은 그 자리에서 손절
         if ok:
             return {"adopted": "yes", "reason": "거래소 포지션을 원장으로 되받았다 — 이제 관리한다"}
         if self._adopt_refused:
@@ -3810,6 +3898,8 @@ class LiveRunner:
         adopted = False
         with contextlib.suppress(Exception):
             adopted = await self.adopt()
+        if adopted:
+            await self._guard_adopted()  # T1225 — 이어받은 그 자리에서 손절
         # 갈림 플래그를 푼다 — 앵커로 회계 대조가 지금부터 다시 시작한다.
         self._session.accounting_ok = True
         self._session.reconciled = True
@@ -8469,11 +8559,9 @@ class LiveRunner:
                 pending_fill = (
                     on_exchange and not on_book and self._session.waiting_trade is not None
                 )
-                streak = getattr(self, "_mismatch_streak", 0)
-                self._mismatch_streak = (
-                    streak + 1 if on_book != on_exchange and not pending_fill else 0
-                )
-                if on_book != on_exchange and self._mismatch_streak >= 2:
+                # 🔴 T1225 — "두 번 연속" 은 **독립된 두 관측**이어야 한다(`_count_mismatch`).
+                streak = self._count_mismatch(on_book != on_exchange and not pending_fill)
+                if on_book != on_exchange and streak >= 2:
                     found.append(
                         {
                             "code": "ledger_mismatch",
@@ -8527,6 +8615,39 @@ class LiveRunner:
                 else:
                     found += liq_findings(held, exchange_liq)
         return found
+
+    def _count_mismatch(self, split: bool) -> int:
+        """감사가 본 "원장 ≠ 거래소" 를 **독립된 관측으로만** 센다 (T1225).
+
+        Args:
+            split: 이번 감사에서 원장과 거래소가 갈렸나(반영 대기 지정가는 뺀 값).
+
+        Returns:
+            지금 연속 수(`_mismatch_streak`). 갈리지 않았으면 0 으로 되돌린다.
+
+        Note:
+            🔴 감사는 걸음 끝과 점검 루프(자물쇠 밖) 두 곳에서 돈다 — 둘이 1 초 안에 겹치면
+            체결 직후의 **같은 늦은 조회**를 두 번 읽어 "두 번 연속" 이 된다(2026-12-01 SOL ·
+            0.6 초 간격). 그래서 앞 관측 뒤 `MISMATCH_CONFIRM_S` 가 지나야 다음 관측으로 센다.
+            그 안의 관측은 버리지도(연속을 끊지도) 세지도 않는다 — 진짜 갈림은 다음 점검(60 초)에
+            그대로 센다.
+
+            이 수가 `ledger_mismatch` 경보와 고아 이어받기(`_retry_adopt`)의 조건이다 — 둘이
+            같은 정의를 쓴다.
+        """
+        state = self.__dict__
+        if not split:
+            state["_mismatch_streak"] = 0
+            state.pop("_mismatch_seen_at", None)
+            return 0
+        streak = int(state.get("_mismatch_streak", 0))
+        last = state.get("_mismatch_seen_at")
+        now = time.monotonic()
+        if streak == 0 or last is None or now - float(last) >= MISMATCH_CONFIRM_S:
+            streak += 1
+            state["_mismatch_seen_at"] = now
+        state["_mismatch_streak"] = streak
+        return streak
 
     async def _audit_position(self, *, on_book: bool) -> dict[str, str]:
         """감사가 보는 거래소 포지션 — 판들이 나눠 쓰는 계좌 전체 한 벌에서 먼저 찾는다 (T832).
@@ -12811,6 +12932,35 @@ class LiveRunner:
             self._log.info(
                 "live_adopt_recovered",
                 payload={"note": "고아였던 포지션을 다시 이어받았다 — 경고를 스스로 걷는다"},
+            )
+            # 🔴 T1225 — 이어받은 그 자리에서 손절을 건다(원장 보유 ⇒ 손절이 덮는다).
+            await self._guard_adopted()
+
+    async def _guard_adopted(self) -> None:
+        """이어받은 **그 자리에서** 손절을 건다 — 원장이 보유를 말하면 손절이 덮는다 (T1225).
+
+        Note:
+            🔴 판이 뜰 때의 이어받기는 바로 뒤에 `_guard_stop` 이 돌지만(`run`), 점검 루프 ·
+            콘솔 · 원장 재정렬의 이어받기는 다음 손절 확인을 **다음 걸음**(1H · 4H 판은 최대
+            4 시간)까지 기다렸다. 점검 루프의 손절 다시 걸기는 감사의 `stop_missing` 이나 닫힌
+            진입 문에서만 도는데, 갓 이어받은 기록은 손절을 걸 기회를 한 번도 안 가져
+            (`_armed_for` · `_share_misses`) 그 발견이 뜨지 않는다. 이어받기가 손절을 원장의
+            마지막 계획에서 되찾은 경우(`_stop_from_ledger` — 거래소에 손절이 없다)가 바로 그
+            무방비 창이다.
+
+            `escalate=False` — 시장가 던지기까지 세는 것은 걸음이다(`_guard_stop` Note).
+            ⛔ 던지지 않는다 — 실패는 오류로 남기고 다음 점검 · 걸음이 다시 건다(규칙 #8).
+        """
+        try:
+            await self._guard_stop(escalate=False)
+        except Exception as exc:
+            self._log.error(
+                "live_adopt_guard_failed",
+                payload={
+                    "error": f"{type(exc).__name__}: {exc}"[:200],
+                    "note": "이어받은 포지션에 손절을 바로 못 걸었다 — "
+                    "다음 점검 · 걸음이 다시 건다",
+                },
             )
 
     async def _withdraw_foreign_stops(self, held: TradeRecord) -> None:

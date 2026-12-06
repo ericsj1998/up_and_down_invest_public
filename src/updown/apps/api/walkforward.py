@@ -3528,9 +3528,18 @@ async def reconcile_once() -> list[Finding]:
     RECON.at = at
     _save_reconcile(at)
     for item in found:
-        _logger.error(
+        # T1222 R2 · T1225 — 발견의 등급대로 찍는다. 반영 중(`reconcile_in_flight`) · 반영
+        #    대기 · 잔재 주문은 코드가 "경고만 한다" 로 정한 것인데, 전부 오류로 찍혀 알림 ·
+        #    점검이 헛걸렸다(12-01 실계좌 SOL 청산 체결 20 초 뒤의 반영 중 한 건이 오류로 남았다).
+        emit = _logger.error if item.level == "error" else _logger.warning
+        emit(
             "reconcile_finding",
-            payload={"code": item.code, "market": item.market, "symbol": item.symbol},
+            payload={
+                "code": item.code,
+                "market": item.market,
+                "symbol": item.symbol,
+                "level": item.level,
+            },
         )
     # 🔴 판마다 **자기 칸이 막혔는지** 꽂는다 — 세션은 API 를 모른다 (계층 유지).
     for handle, runner in LIVE_RUNNERS.items():

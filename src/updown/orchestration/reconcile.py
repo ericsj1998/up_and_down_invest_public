@@ -31,6 +31,17 @@ D 는 그 뒤에 실물로 나왔다 (2026-08-26 이력): 손절이 발동했는
 
 ⚠️ **부분 보호가 무보호보다 더 위험하다** — 무보호는 눈에 띄지만 부분 보호는 안 띈다.
 
+## 불변식: 거래소 포지션 ⇒ 크기를 덮는 손절 (T1225)
+
+축 D 는 **반영 중이라는 분류가 가리지 못한다.** "봉 사이 체결 반영 대기"(A') · "판이 지금
+움직이는 중"(A'') 은 원장과 거래소의 **시차**를 설명할 뿐이고, 포지션 대 조건부는 거래소
+한쪽만의 사실이다. 예전에는 A' · A'' 이 `continue` 로 축 D 를 건너뛰어, 반영 대기 칸은 손절이
+덮든 말든 **같은 경고(warn)** 였다 — 2026-11-07 ~ 11-08 실계좌 엔진 다리의 낮 체결 29 계약이
+30 시간 동안 반영 대기 917 건으로 남았는데, 그 가운데 재난 손절이 붙기 전(11-07 01:08 UTC
+고침 배포 전)과 뒤를 대조가 가르지 못했다. 이제 두 분류와 고아(A)도 덮이지 않은 계약이 있으면
+축 D 를 같이 낸다 — 분류가 대조마다 바뀌어도(고아 → 이어받음 → 보유) 축 D 의 연속 관측이
+끊기지 않는다. 진입 직후의 몇 초는 축 D 의 연속 관측 유예(`NAKED_STRIKES`)가 걸러 준다.
+
 ## ⛔ 포지션이 있으면 주문을 건드리지 않는다
 
 조건부는 그 포지션의 **유일한 보호막**이다 (`leftovers.py` 와 같은 원칙). 잔재를
@@ -245,6 +256,43 @@ def stop_fired_within(rows: list[dict[str, str]], *, now: float, seconds: float)
     return frozenset(out)
 
 
+def uncovered(shot: Snapshot) -> Finding | None:
+    """축 D — 들고 있는데 **손절이 그만큼을 못 덮는가** (T1225 로 따로 뺐다).
+
+    Args:
+        shot: (거래소, 종목) 한 칸.
+
+    Returns:
+        덮이지 않은 계약이 있으면 `NAKED` 발견. 포지션이 없거나 · 다 덮였거나 · 보호 물량을 못
+        셌으면(`UNKNOWN`) None.
+
+    Note:
+        🔴 2026-08-26 실측: 손절이 발동했는데 118 계약 중 **35 만 체결되고 83 이 Gate 의
+        가격보호(`price_rate_proteced`)에 죽었다.** 남은 83 은 그때부터 무방비다.
+
+        ⚠️ **부분 보호가 무보호보다 더 위험하다** — 화면에 조건부가 보이므로 사람은 지켜지고
+        있다고 읽는다.
+
+        ⭐ 반영 중 분류(A' · A'')에서도 부른다 — 그 분류는 원장 쪽 시차를 설명할 뿐 거래소의
+        "포지션 대 조건부" 를 설명하지 못한다(모듈 머리말 불변식).
+    """
+    if shot.held == 0 or shot.protected == UNKNOWN or shot.protected >= abs(shot.held):
+        return None
+    gap = abs(shot.held) - shot.protected
+    return Finding(
+        code=NAKED,
+        market=shot.market,
+        symbol=shot.symbol,
+        level="error",
+        detail=(
+            f"{abs(shot.held)} 계약을 들고 있는데 조건부는 "
+            f"{shot.protected} 계약만 덮는다 — **{gap} 계약이 무방비**다. "
+            "손절이 부분 체결로 끝났거나(가격보호·얇은 호가) 아예 안 걸렸다"
+        ),
+        orders=shot.orders,
+    )
+
+
 def compare(snapshots: list[Snapshot]) -> list[Finding]:
     """스냅샷들을 훑어 갈린 것만 골라낸다 — **순수 함수**다 (I/O 없음).
 
@@ -281,11 +329,18 @@ def compare(snapshots: list[Snapshot]) -> list[Finding]:
                     detail=(
                         f"거래소에 {shot.held:+d} 계약이 있고 판 {shot.owned or shot.symbol} 의 "
                         "지정가가 대기 중이다 — 봉 사이에 채워진 진입이며 러너가 30초 안에 "
-                        "원장에 옮기고 손절을 건다. 계속 남으면 고아로 본다"
+                        "원장에 옮기고 손절을 건다. 손절이 그 계약을 못 덮은 채 이어지면 "
+                        "무방비(축 D · 오류)가 같이 뜬다"
                     ),
                     orders=shot.orders,
                 )
             )
+            # 🔴 T1225 — 반영 대기는 원장 쪽 시차다. 그 계약을 덮는 손절이 없으면 축 D 를 같이
+            #    낸다(11-07 엔진 다리 29 계약 — 손절 전 · 뒤가 같은 warn 이었다). 연속 유예는
+            #    축 D 의 것.
+            naked = uncovered(shot)
+            if naked is not None:
+                out.append(naked)
             continue
         # ── A''. 갈렸는데 그 판이 **지금 포지션을 바꾸는 중**이다 (T852 F2) ─────────
         #
@@ -314,6 +369,10 @@ def compare(snapshots: list[Snapshot]) -> list[Finding]:
                     orders=shot.orders,
                 )
             )
+            # T1225 — 움직이는 중이어도 덮이지 않은 계약은 축 D 다(위 A' 와 같은 까닭).
+            naked = uncovered(shot)
+            if naked is not None:
+                out.append(naked)
             continue
         # ── A. 거래소에 있는데 원장에 없다 ──────────────────────────────
         if shot.held != 0 and not shot.on_book:
@@ -332,31 +391,17 @@ def compare(snapshots: list[Snapshot]) -> list[Finding]:
                     orders=shot.orders,
                 )
             )
+            # T1225 — 고아도 덮였는지 아닌지를 같이 말한다. 안 그러면 고아 → 이어받음(원장 보유 ·
+            #    손절 아직)으로 바뀌는 순간 축 D 의 연속 관측이 처음부터 다시 세져, 덮이지 않은
+            #    계약이 한 대조 주기 더 진입을 안 막는다(속성 시험이 찾음).
+            naked = uncovered(shot)
+            if naked is not None:
+                out.append(naked)
             continue
-        # ── D. 들고 있는데 **손절이 그만큼을 못 덮는다** ────────────────
-        #
-        # 🔴 2026-08-26 실측: 손절이 발동했는데 118 계약 중 **35 만 체결되고 83 이
-        #    Gate 의 가격보호(`price_rate_proteced`)에 죽었다.** 남은 83 은 그때부터
-        #    무방비다. 지금 대조는 "포지션이 있나/없나" 만 봐서 이것을 못 봤다.
-        #
-        # ⚠️ **부분 보호가 무보호보다 더 위험하다** — 화면에 조건부가 보이므로
-        #    사람은 지켜지고 있다고 읽는다.
-        if shot.held != 0 and shot.protected != UNKNOWN and shot.protected < abs(shot.held):
-            gap = abs(shot.held) - shot.protected
-            out.append(
-                Finding(
-                    code=NAKED,
-                    market=shot.market,
-                    symbol=shot.symbol,
-                    level="error",
-                    detail=(
-                        f"{abs(shot.held)} 계약을 들고 있는데 조건부는 "
-                        f"{shot.protected} 계약만 덮는다 — **{gap} 계약이 무방비**다. "
-                        "손절이 부분 체결로 끝났거나(가격보호·얇은 호가) 아예 안 걸렸다"
-                    ),
-                    orders=shot.orders,
-                )
-            )
+        # ── D. 들고 있는데 **손절이 그만큼을 못 덮는다** (`uncovered`) ──────
+        naked = uncovered(shot)
+        if naked is not None:
+            out.append(naked)
             continue
         # ── B. 원장은 들고 있다는데 거래소가 비었다 ────────────────────
         if shot.held == 0 and shot.on_book:

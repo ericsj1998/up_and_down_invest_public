@@ -155,6 +155,8 @@ class _Runner(LiveRunner):
                 auto=True,
                 playbooks=(book, book),
                 release=self._release,
+                # T1225 — 이어받기가 먼저 "원장이 최근 닫은 같은 포지션" 을 본다(늦은 조회 가르기).
+                cursor=datetime(2026, 1, 2, tzinfo=UTC),
             ),
         )
         self._store = None

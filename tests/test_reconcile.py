@@ -168,9 +168,14 @@ class TestPartialProtectionIsWorseThanNone:
         assert compare([shot(held=118, owned="BTC_USDT", on_book=True, protected=UNKNOWN)]) == []
 
     def test_an_orphan_wins_over_partial_cover(self) -> None:
-        """원장이 아예 모르는 포지션이면 보호 여부보다 그것이 먼저다."""
+        """원장이 아예 모르는 포지션이면 보호 여부보다 그것이 먼저다 — 덮였는지도 같이 말한다.
+
+        T1225: 고아가 이어받아져(원장 보유 · 손절 아직) 축 D 로 넘어가는 순간 연속 관측이
+        끊기지 않게, 덮이지 않은 고아는 축 D 를 같이 낸다(`test_t1225_order_lifecycle.py`).
+        """
         found = compare([shot(held=118, protected=35)])
-        assert [f.code for f in found] == [ORPHAN]
+        assert [f.code for f in found] == [ORPHAN, NAKED]
+        assert [f.code for f in compare([shot(held=118, protected=118)])] == [ORPHAN]
 
 
 class TestCountingTheCover:
