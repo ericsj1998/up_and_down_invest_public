@@ -128,3 +128,10 @@ if [ "${PRUNE:-0}" = "1" ]; then
 else
   echo "건너뜀 — PRUNE=1 이면 지금 · 아니면 조용한 시각에: bash scripts/ops/remote.sh scripts/deploy/prune_images.sh"
 fi
+
+# 배포 뒤 점검은 **부르는 법만 찍는다**(자동으로 안 부른다 · 사용자 결정 2026-12-07 · T1222 §9 ①) —
+#    기동 직후에는 정시(:00)에만 값을 받는 입력을 아직 못 봐 통과가 반쪽이고, 점검의 ⛔ 이 배포 실패처럼
+#    보이면 되돌릴지 헷갈린다. 배포 흐름 · 끝 값은 그대로다.
+echo "=== 8) 배포 뒤 점검(손으로 · 읽기 전용)"
+echo "지금 한 번: make post-deploy-check   (= bash scripts/ops/remote.sh scripts/ops/post_deploy_check.sh $TAG)"
+echo "발동 정시(:00)가 지난 뒤(:10 쯤) 한 번 더 — 정시에만 값을 받는 입력은 그때 보인다"
