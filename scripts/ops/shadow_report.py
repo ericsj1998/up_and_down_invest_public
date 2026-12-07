@@ -7,8 +7,10 @@
 맞대는 것 — 판정 키 = (종목 · 판정 봉 · 다리):
 1. 막힌 후보의 까닭 코드(그림자 DB `event_logs` ↔ 실계좌 `blocked.tsv`)
 2. 진입(그림자 `shadow_paper_entry` ↔ 실계좌 `trades.tsv` 의 진입 시각)
-3. 차례 줄 순서(`live_rank_turn`) · 엔진 작업 결과(정산 펀딩 · 순위 폭 · 교체 · 시장 사건)
-4. 오류 · 경고 종류별 수
+3. 청산(그림자 `shadow_paper_exit` ↔ 실계좌 `trades.tsv` 의 닫힌 시각 · 결과 — 심은 열린 매매가
+   실계좌와 같은 봉에서 닫히는가)
+4. 차례 줄 순서(`live_rank_turn`) · 엔진 작업 결과(정산 펀딩 · 순위 폭 · 교체 · 시장 사건)
+5. 오류 · 경고 종류별 수
 
 불변식(양쪽이 같아도 어기면 실패 — 옛 판에도 있던 결함을 잡는 칸):
   ① 차례 줄은 점수 순 ② 새 입력이 첫 바퀴 뒤에 "모름" 이 아님 ③ 종목 교체가 새 멤버를
@@ -80,6 +82,8 @@ SOURCE_EVENTS = (
     "session_candidate_blocked",
     "shadow_write_refused",
     "shadow_paper_entry",
+    "shadow_paper_exit",
+    "shadow_trace_skipped",
     "notify_shadow_muted",
     "ratelimit_paths",
     "api_memory_beat",
@@ -89,8 +93,17 @@ SOURCE_EVENTS = (
 )
 """이 보고가 글자로 기대는 사건 이름 — 소스에서 이름이 바뀌면 시험(`tests/test_shadow_mode.py`)이
 깨진다. 조용히 "증거 0" 으로 넘어가지 않게."""
-SHADOW_ONLY = {"notify_shadow_muted", "shadow_paper_entry"}
+SHADOW_ONLY = {
+    "notify_shadow_muted",
+    "shadow_paper_entry",
+    "shadow_paper_exit",
+    "shadow_trace_skipped",
+}
 """그림자에만 있는 것이 정상인 사건(새 종류로 안 센다)."""
+EXIT_SLACK = timedelta(minutes=15)
+"""같은 매매의 청산 시각 차이를 "같다" 로 보는 폭 — 그림자 종이 청산은 판정 봉(5 분 봉 시작)에
+적히고 실계좌는 거래소 체결 시각이라 마감 청산도 몇 분 갈린다(근거: 12-07 00:00 마감 청산 ·
+실계좌 00:00:2x · 그림자 23:55). 이보다 크면(예: 거래소 손절 대 봉 확인 손절) 차이로 센다."""
 OBSERVE_TRACES = {
     "live_reconcile_no_fill",
     "reconcile_ghost_ledger",
@@ -243,6 +256,63 @@ def entries_shadow(items: list[dict[str, Any]]) -> set[tuple[str, str, str]]:
             )
         )
     return out
+
+
+ExitKey = tuple[str, str, str]
+"""청산 맞대기 키 — (종목 · 그 매매의 진입 시각(분) · 다리). 심은 매매는 실계좌와 진입 시각이
+같다."""
+
+
+def exits_live(
+    path: Path, start: datetime, end: datetime, symbols: set[str]
+) -> dict[ExitKey, tuple[datetime, str]]:
+    """실계좌 청산 — 창 안에 닫힌 매매 → (닫힌 시각 · 결과) · 열 순서 `live_review_dump.sh` 2)."""
+    out: dict[ExitKey, tuple[datetime, str]] = {}
+    if not path.is_file():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        cells = line.split("\t")
+        if len(cells) < TRADE_CELLS + 1 or cells[1] not in symbols or not cells[10]:
+            continue
+        try:
+            placed, closed = parse_ts(cells[8]), parse_ts(cells[10])
+        except ValueError:
+            continue
+        if start <= closed <= end:
+            key = (cells[1], placed.strftime("%Y-%m-%dT%H:%M"), leg_of(cells[4]))
+            out[key] = (closed, cells[6])
+    return out
+
+
+def exits_shadow(items: list[dict[str, Any]]) -> dict[ExitKey, tuple[datetime, str]]:
+    """그림자가 냈을 청산(`shadow_paper_exit`) → (닫힌 시각 · 결과)."""
+    out: dict[ExitKey, tuple[datetime, str]] = {}
+    for item in items:
+        if item.get("event_type") != "shadow_paper_exit":
+            continue
+        body = payload(item)
+        placed = parse_ts(str(body.get("placed_at")))
+        key = (
+            str(body.get("symbol")),
+            placed.strftime("%Y-%m-%dT%H:%M"),
+            leg_of(str(body.get("leg"))),
+        )
+        out[key] = (parse_ts(str(body.get("closed_at"))), str(body.get("outcome")))
+    return out
+
+
+def exit_rows(
+    shadow: dict[ExitKey, tuple[datetime, str]], live: dict[ExitKey, tuple[datetime, str]]
+) -> list[str]:
+    """청산 차이 줄 — 한쪽에만 있거나, 닫힌 시각이 `EXIT_SLACK` 넘게 갈리거나, 결과가 다르다."""
+    rows: list[str] = []
+    for key in sorted(set(shadow) | set(live)):
+        left, right = shadow.get(key), live.get(key)
+        if left and right and abs(left[0] - right[0]) <= EXIT_SLACK and left[1] == right[1]:
+            continue
+        cell = lambda v: "—" if v is None else f"{v[0]:%m-%d %H:%M} {v[1]}"  # noqa: E731
+        rows.append(f"| {key[0]} | {key[1]} | {key[2]} | {cell(left)} | {cell(right)} |")
+    return rows
 
 
 def rank_orders(items: list[dict[str, Any]]) -> dict[str, list[tuple[str, Decimal]]]:
@@ -631,10 +701,11 @@ def main() -> int:
     e_live = (
         set() if args.invariants_only else entries_live(live / "trades.tsv", started, end, symbols)
     )
-    held = {
-        str(p.get("contract"))
-        for p in json.loads((REPO / env["SHADOW_STATE_PATH"]).read_text()).get("positions", [])
-    }
+    state = json.loads((REPO / env["SHADOW_STATE_PATH"]).read_text())
+    seeded = {str(t.get("symbol")) for t in state.get("seeded_trades", [])}
+    # 심은 매매가 덮지 못한 보유(펀드 밖 판 · 엔진 다리 · `--no-trades`) — 그 종목은 판이 입양해
+    # 원래 다리의 청산 · 자리를 못 따른다(v1 한계 ① 의 남은 몫).
+    adopted = {str(p.get("contract")) for p in state.get("positions", [])} - seeded
     entry_rows: list[str] = []
     for key in sorted(e_shadow ^ e_live):
         side = "그림자만" if key in e_shadow else "실계좌만"
@@ -645,12 +716,21 @@ def main() -> int:
             entry_rows.append(
                 row
                 + (
-                    " (실계좌 보유 중 종목 — 그림자 원장엔 열린 매매가 없다 · v1 한계)"
-                    if key[0] in held
+                    " (심은 매매가 없는 실계좌 보유 종목 — 그림자는 입양했다)"
+                    if key[0] in adopted
                     else ""
                 )
             )
-    differ_total = len(differ) + len(entry_rows)
+    # ── 맞대기 3: 청산(심은 매매 · 종이 진입) — 보유 봉 수가 같은지
+    x_rows: list[str] = []
+    if not args.invariants_only:
+        for row in exit_rows(
+            exits_shadow(shadow_items), exits_live(live / "trades.tsv", started, end, symbols)
+        ):
+            leg = row.split(" | ")[2]
+            (meant if leg in intended["leg"] else x_rows).append(row)
+    skipped = sum(1 for i in shadow_items if i.get("event_type") == "shadow_trace_skipped")
+    differ_total = len(differ) + len(entry_rows) + len(x_rows)
 
     # ── 불변식 — "새 종류" = 실계좌 스냅샷 전체(최근 며칠)에 한 번도 없던 종류. 창만 보면 드문
     #    경고가 새로 보인다.
@@ -672,9 +752,7 @@ def main() -> int:
         fails.append(f"걸러지지 않은 차이 {differ_total}")
     unseen = verdict.unseen
 
-    total = Decimal(
-        str(json.loads((REPO / env["SHADOW_STATE_PATH"]).read_text())["account"].get("total", "0"))
-    )
+    total = Decimal(str(state["account"].get("total", "0")))
     budget_sum = sum((m for _, m in runs if m is not None), Decimal(0))
     share = total / len(runs) if runs else Decimal(0)
     if fails:
@@ -708,6 +786,9 @@ def main() -> int:
         f"- 실패 까닭: {', '.join(fails) or '없음'} · 못 본 불변식: "
         f"{', '.join(c.label for c in unseen) or '없음'} · 끌 때 잘린 작업(셈에서 뺌) "
         f"{verdict.cut} · 관찰 전용 흔적(냈을 진입 종목의 대조 사건 · 셈에서 뺌) {verdict.traces}",
+        f"- 심은 열린 매매 {len(state.get('seeded_trades', []))} · 심은 매매 없이 입양한 보유 "
+        f"{sorted(adopted) or '없음'} · 종이 매매라 대조를 건너뛴 사건(`shadow_trace_skipped`) "
+        f"{skipped}",
         "",
         "## 불변식",
         "",
@@ -750,6 +831,16 @@ def main() -> int:
         "| 종목 | 진입 시각 | 다리 | 어느 쪽 |",
         "|---|---|---|---|",
         *entry_rows[:200],
+        "",
+        f"## 차이 — 청산({len(x_rows)})",
+        "",
+        "- 키 = 그 매매의 진입 시각 · 닫힌 시각이 "
+        f"{int(EXIT_SLACK.total_seconds() // 60)} 분 안이고 결과가 같으면 같은 청산으로 본다"
+        "(그림자는 판정 봉 시각 · 실계좌는 체결 시각).",
+        "",
+        "| 종목 | 진입 시각 | 다리 | 그림자(닫힘 · 결과) | 실계좌(닫힘 · 결과) |",
+        "|---|---|---|---|---|",
+        *x_rows[:200],
         "",
         f"## 의도한 변경으로 거른 것({len(meant)})",
         "",

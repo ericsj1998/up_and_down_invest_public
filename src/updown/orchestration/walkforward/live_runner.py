@@ -4116,7 +4116,12 @@ class LiveRunner:
 
             ⚠️ 이것은 **판정이 아니다.** 진입 판단은 여전히 봉 마감에서만 돈다 —
             그 둘을 섞으면 라이브와 백테스트가 다른 규칙으로 돌게 된다 (절대 규칙 #5).
+
+            T1180 — 그림자 판이 스스로 낸 종이 매매로 상태 파일과 갈렸으면 건너뛴다
+            (`shadow_trace` · 그림자가 아니면 늘 빈 값이라 이 줄은 아무 일도 안 한다).
         """
+        if self._shadow_skip("reconcile"):
+            return False
         if self._shared:
             return await self._reconcile_shares()
         held = next(
@@ -8602,7 +8607,11 @@ class LiveRunner:
         #    같은 순간의 같은 값이라 판정은 한 글자도 안 바뀌고, 보유 판의 `positions/<SYM>` 조회가
         #    바퀴마다 2 → 1 로 준다(2026-11-02 실측: 보유 판 84 회 / 16 분 중 절반이 이 중복).
         position_seen: dict[str, str] | None = None
-        if isinstance(self._orders, PositionAware):
+        # T1180 — 그림자 판이 스스로 낸 종이 매매로 상태 파일과 갈렸으면 ⑧ · ⑨ 를 건너뛴다
+        #    (`shadow_trace` · 그림자가 아니면 늘 거짓이라 예전 그대로). 갈림 연속 수도 안 센다 —
+        #    세면 고아 이어받기(`_retry_adopt`)가 종이로 닫은 심은 매매를 다시 줍는다.
+        shadow_split = self._shadow_skip("audit_position")
+        if isinstance(self._orders, PositionAware) and not shadow_split:
             try:
                 position = await self._audit_position(on_book=held is not None)
             except Exception:
@@ -8666,7 +8675,7 @@ class LiveRunner:
             (item for item in self._session.ledger.records if item.outcome is Outcome.OPEN),
             None,
         )
-        if held is not None and isinstance(self._orders, PositionAware):
+        if held is not None and isinstance(self._orders, PositionAware) and not shadow_split:
             try:
                 snapshot = (
                     position_seen
@@ -9005,21 +9014,99 @@ class LiveRunner:
             },
         )
 
-    def _note_shadow_entries(self) -> None:
-        """그림자 판(T1180)이 **냈을** 진입을 한 번씩 사건으로 남긴다 — 주문은 안 낸다.
+    def _shadow_inherited(self) -> set[str]:
+        """그림자 판(T1180)이 **물려받은** 보유 — 심은 열린 매매(되살린 기록) · 입양 기록.
 
-        Note:
-            맞대기 보고(`scripts/ops/shadow_report.py`)가 같은 판정 봉의 실계좌 진입
-            (`trades.tsv`)과 견준다. 값은 원장 기록 그대로 옮긴다(바꾸지 않는다 · 절대
-            규칙 #4).
+        Returns:
+            매매 id 들. 그림자가 스스로 낸 진입(종이 진입)은 여기 없다.
         """
-        noted = self.__dict__.setdefault("_shadow_noted", set())
-        # 이어받은 보유(되살린 기록 `_revived_open` · 입양 기록 `placed[..].status == adopted`)는
-        # 그림자가 낸 진입이 아니다(첫 실전 12-05: BTC 입양이 냈을 진입으로 섞임).
         revived: frozenset[str] = getattr(self, "_revived_open", frozenset())
         placed: dict[str, dict[str, str]] = getattr(self, "placed", {})
-        inherited = set(revived) | {k for k, v in placed.items() if v.get("status") == "adopted"}
+        return set(revived) | {k for k, v in placed.items() if v.get("status") == "adopted"}
+
+    def shadow_trace(self) -> str:
+        """그림자 판의 원장이 **스스로 낸 종이 매매**로 상태 파일과 일부러 갈렸나 (T1180).
+
+        Returns:
+            갈렸으면 까닭(`paper_entry:<매매 id>` · `paper_exit:<매매 id>`), 아니면 빈 문자열.
+            🔴 그림자가 아니면(실계좌 · 배율 못 맞춘 비상 관찰 전용) **언제나 빈 문자열**이다 —
+            이 값을 보는 대조 · 감사 · 고아 이어받기는 그때 예전과 한 글자도 다르지 않다.
+
+        Note:
+            그림자의 "거래소" 는 심은 실계좌 스냅샷(상태 파일)이라 그림자가 낸 진입 · 청산을
+            모른다. 그 뒤의 원장 ≠ 거래소 는 결함이 아니라 관찰 전용의 흔적이다. 대조 · 감사가
+            그것을 유령 · 고아로 읽으면 가짜 오류가 쌓이고(12-07 둘째 실행 104 건) 대조가 그 종목
+            진입을 막으며, 고아 이어받기는 종이로 닫은 심은 매매를 다시 주워 실계좌와 다른 보유가
+            된다. 종이 매매가 없는 판은 그대로 대조한다 — 심은 매매가 스냅샷과 같은지 보는 눈이다.
+        """
+        if not getattr(self, "shadow", False):
+            return ""
+        inherited = self._shadow_inherited()
         for item in self._session.ledger.records:
+            if item.outcome is Outcome.OPEN and item.trade_id not in inherited:
+                return f"paper_entry:{item.trade_id}"
+            if item.trade_id in inherited and item.outcome is not Outcome.OPEN:
+                return f"paper_exit:{item.trade_id}"
+        return ""
+
+    def _shadow_skip(self, where: str) -> bool:
+        """그림자 흔적이 있으면 이 대조 단계를 건너뛴다 — 건너뛴 사실은 까닭마다 한 번 남긴다.
+
+        Args:
+            where: 건너뛴 단계 이름(`reconcile` · `audit_position` · `retry_adopt`).
+
+        Returns:
+            건너뛰면 참. 그림자가 아니면 언제나 거짓(`shadow_trace`).
+        """
+        trace = self.shadow_trace()
+        if not trace:
+            return False
+        noted = self.__dict__.setdefault("_shadow_skipped", set())
+        if (where, trace) not in noted:
+            noted.add((where, trace))
+            self._log.info(
+                "shadow_trace_skipped",
+                payload={
+                    "where": where,
+                    "trace": trace,
+                    "note": "그림자가 낸 종이 매매라 상태 파일(실계좌 스냅샷)과 다르다 — "
+                    "대조 · 감사 · 이어받기를 건너뛴다(결함 아님)",
+                },
+            )
+        return True
+
+    def _note_shadow_entries(self) -> None:
+        """그림자 판(T1180)이 **냈을** 진입 · 청산을 한 번씩 사건으로 남긴다 — 주문은 안 낸다.
+
+        Note:
+            맞대기 보고(`scripts/ops/shadow_report.py`)가 같은 판정 봉의 실계좌 진입 · 청산
+            (`trades.tsv`)과 견준다. 값은 원장 기록 그대로 옮긴다(바꾸지 않는다 · 절대
+            규칙 #4). 청산은 심은 매매(실계좌와 같은 매매 id)든 종이 진입이든 원장이 닫으면
+            남긴다 — 심은 매매의 보유 봉 수가 실계좌와 같은지 보는 증거다.
+        """
+        noted = self.__dict__.setdefault("_shadow_noted", set())
+        exits = self.__dict__.setdefault("_shadow_exits", set())
+        # 이어받은 보유(되살린 기록 `_revived_open` · 입양 기록 `placed[..].status == adopted`)는
+        # 그림자가 낸 진입이 아니다(첫 실전 12-05: BTC 입양이 냈을 진입으로 섞임).
+        inherited = self._shadow_inherited()
+        for item in self._session.ledger.records:
+            if item.closed_at is not None and item.trade_id not in exits:
+                if item.trade_id in inherited or item.trade_id in noted:
+                    exits.add(item.trade_id)
+                    self._log.info(
+                        "shadow_paper_exit",
+                        payload={
+                            "trade_id": item.trade_id,
+                            "leg": item.playbook,
+                            "inherited": item.trade_id in inherited,
+                            "placed_at": item.placed_at.isoformat(),
+                            "closed_at": item.closed_at.isoformat(),
+                            "outcome": str(getattr(item.outcome, "value", item.outcome)),
+                            "exit": None if item.exit_price is None else str(item.exit_price),
+                            "note": "그림자 판 — 청산 주문은 안 냈다",
+                        },
+                    )
+                continue
             if item.outcome is not Outcome.OPEN or item.trade_id in noted:
                 continue
             if item.trade_id in inherited:
@@ -12985,6 +13072,8 @@ class LiveRunner:
             return
         if any(item.outcome is Outcome.OPEN for item in self._session.ledger.records):
             return
+        if self._shadow_skip("retry_adopt"):
+            return  # T1180 — 종이로 닫은 심은 매매를 상태 파일에서 다시 줍지 않는다
         if getattr(self._session, "waiting_trade", None) is not None:
             return  # 우리 지정가가 봉 사이에 채워진 것 — 고아가 아니라 반영 대기다
         if getattr(self, "_maker_exit", None) or self._exit_state()[0]:

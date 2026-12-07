@@ -68,6 +68,7 @@ from updown.apps.api.exchange_snapshot import venue_snapshot
 from updown.apps.api.stock_order import StockOrderRejectedError, hours_of, stock_order_terms
 from updown.common.cache import TtlCache
 from updown.common.config import load_settings as load_app_settings
+from updown.common.config import shadow_flag
 from updown.common.costs import (
     DEFAULT_CONFIG_PATH,
     TICK_RATIO,
@@ -3448,6 +3449,52 @@ def _settle_naked(found: list[Finding]) -> list[Finding]:
     ]
 
 
+_SHADOW_TRACES_NOTED: set[tuple[str, str]] = set()
+"""그림자 흔적으로 거른 (칸 · 코드) — 같은 것을 대조마다 다시 적지 않는다(T1180)."""
+
+
+def _drop_shadow_traces(found: list[Finding]) -> list[Finding]:
+    """그림자 판이 스스로 낸 종이 매매로 갈린 칸의 발견을 뺀다 — **그림자 모드에서만** 부른다.
+
+    Args:
+        found: 이번 대조의 발견.
+
+    Returns:
+        그림자 흔적(`LiveRunner.shadow_trace`)이 있는 판의 칸을 뺀 발견. 뺀 것은 칸 · 코드마다
+        한 번 `shadow_trace_skipped` 로 남긴다.
+
+    Note:
+        그림자의 거래소는 심은 실계좌 스냅샷이라 그림자가 낸 진입 · 청산을 모른다 — 그 칸의 유령 ·
+        고아는 결함이 아니다. 남기면 가짜 오류가 쌓이고 `RECON.blocked` 가 그 종목의 다음 진입을
+        막아 실계좌와 다른 판정이 된다(12-07 둘째 실행 `reconcile_ghost_ledger` 35 건). 종이 매매가
+        없는 칸은 그대로 둔다 — 심은 매매가 스냅샷과 같은지 보는 눈이다.
+    """
+    traced = {
+        f"{runner.instrument.market.value}:{runner.instrument.symbol}": trace
+        for runner in LIVE_RUNNERS.values()
+        if (trace := runner.shadow_trace())
+    }
+    kept: list[Finding] = []
+    for item in found:
+        trace = traced.get(item.key)
+        if trace is None:
+            kept.append(item)
+            continue
+        if (item.key, item.code) not in _SHADOW_TRACES_NOTED:
+            _SHADOW_TRACES_NOTED.add((item.key, item.code))
+            _logger.info(
+                "shadow_trace_skipped",
+                payload={
+                    "where": "reconcile_once",
+                    "code": item.code,
+                    "symbol": item.symbol,
+                    "trace": trace,
+                    "note": "그림자가 낸 종이 매매라 상태 파일과 다르다 — 대조 발견에서 뺐다",
+                },
+            )
+    return kept
+
+
 def load_reconcile() -> None:
     """저장된 계수기를 되살린다 — **기동 때 한 번**.
 
@@ -3562,6 +3609,8 @@ async def reconcile_once() -> list[Finding]:
                 )
             )
     found = _settle_naked(compare(shots))
+    if shadow_flag():
+        found = _drop_shadow_traces(found)  # T1180 — 그림자 판에서만(실계좌는 이 줄을 안 지난다)
     _note_flights(found)
     at = datetime.now(UTC)
     FOUND[:] = found

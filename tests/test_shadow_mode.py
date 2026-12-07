@@ -14,7 +14,7 @@ import ast
 import inspect
 import json
 import types
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -362,6 +362,7 @@ class TestRunner:
             _session=types.SimpleNamespace(ledger=types.SimpleNamespace(records=[_record("t1")])),
         )
         fake._note_shadow_entries = types.MethodType(LiveRunner._note_shadow_entries, fake)  # pyright: ignore[reportPrivateUsage]
+        fake._shadow_inherited = types.MethodType(LiveRunner._shadow_inherited, fake)  # pyright: ignore[reportPrivateUsage]
         return fake
 
     async def test_shadow_runner_notes_paper_entries_once_and_sends_nothing(self) -> None:
@@ -425,6 +426,284 @@ class TestRunner:
         source = inspect.getsource(wf._live_start)  # pyright: ignore[reportPrivateUsage]
         assert "runner.shadow = load_app_settings().shadow_mode" in source
         assert "runner.observe_only = watching or runner.shadow" in source
+
+    async def test_paper_exit_of_a_seeded_trade_is_noted_once(self) -> None:
+        """심은 매매를 원장이 닫으면(마감 청산) 청산을 한 번 남긴다 — 보유 봉 수를 맞대는 증거."""
+        from updown.orchestration.walkforward.ledger import Outcome
+        from updown.orchestration.walkforward.live_runner import LiveRunner
+
+        fake = self._runner(shadow=True)
+        fake._revived_open = frozenset({"t1"})
+        await LiveRunner._place(fake)  # pyright: ignore[reportPrivateUsage]
+        done = fake._session.ledger.records[0].closed(
+            at=datetime(2026, 12, 7, tzinfo=UTC), price=Decimal("101"), outcome=Outcome.TIME_EXIT
+        )
+        fake._session.ledger.records = [done]
+        await LiveRunner._place(fake)  # pyright: ignore[reportPrivateUsage]
+        await LiveRunner._place(fake)  # pyright: ignore[reportPrivateUsage]
+        exits = [p for e, p in fake._log.lines if e == "shadow_paper_exit"]
+        assert [e for e, _ in fake._log.lines if e == "shadow_paper_entry"] == []
+        assert len(exits) == 1 and exits[0]["inherited"] is True
+        assert exits[0]["outcome"] == Outcome.TIME_EXIT.value and exits[0]["exit"] == "101"
+
+
+# ── 4-1. 심은 매매 · 종이 매매와 거래소 쓰기 길(T1180 §11) ───────────────
+
+
+def _seeded(state: Path, *, shadow: bool) -> tuple[Any, ShadowTradeClient, _NoNetwork]:
+    """진짜 러너 · 진짜 세션 · 그림자 클라이언트를 단 페이퍼 어댑터 — 심은 열린 매매 하나를 든다.
+
+    상태 파일(실계좌 스냅샷 꼴)에 BTC 3 계약 롱 · 걸린 손절 하나가 있고, 원장에는 같은 매매가
+    되살린 기록(`_revived_open`)으로 있다 — `shadow_seed.py` 가 심은 뒤 판이 뜬 모양.
+    """
+    from collections.abc import Sequence
+
+    from updown.analysis.playbook.types import Family, Playbook
+    from updown.common.domain.candle import Candle
+    from updown.common.domain.instrument import (
+        AssetType,
+        Currency,
+        Instrument,
+        Market,
+        MarketGroup,
+        Timeframe,
+    )
+    from updown.marketdata.provider import MarketDataProvider
+    from updown.orchestration.walkforward import Ledger, Session
+    from updown.orchestration.walkforward.ledger import Actor, Direction, Outcome, TradeRecord
+    from updown.orchestration.walkforward.live_feed import LiveFeed
+    from updown.orchestration.walkforward.live_runner import LiveRunner
+
+    body = json.loads(state.read_text())
+    body["positions"] = [{"contract": "BTC_USDT", "size": 3, "entry_price": "800"}]
+    body["price_orders"] = [
+        {"id": 9, "initial": {"contract": "BTC_USDT", "size": 0, "price": "0"}, "trigger": {}}
+    ]
+    state.write_text(json.dumps(body))
+    btc = Instrument(Market.GATE, "BTC_USDT", "비트코인 무기한", AssetType.COIN, Currency.USD)
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+
+    def candle(frame: Timeframe, ts: datetime) -> Candle:
+        price = Decimal(1000)
+        return Candle(
+            instrument=btc,
+            timeframe=frame,
+            ts=ts,
+            open=price,
+            high=price + 1,
+            low=price - 1,
+            close=price,
+            volume=Decimal(1),
+        )
+
+    source: dict[Timeframe, Sequence[Candle]] = {
+        Timeframe.M5: [candle(Timeframe.M5, start + timedelta(minutes=5 * i)) for i in range(312)],
+        Timeframe.M15: [
+            candle(Timeframe.M15, start + timedelta(minutes=15 * i)) for i in range(104)
+        ],
+        Timeframe.H1: [candle(Timeframe.H1, start + timedelta(hours=i)) for i in range(26)],
+    }
+    book = Playbook(
+        playbook_id="seeded_leg",
+        version="0",
+        market_groups=(MarketGroup.COIN,),
+        timeframe=Timeframe.H1,
+        regimes=(),
+        primary_family=Family.TREND,
+        setups=(),
+        hold_through_turn=True,
+        full_ride=True,
+        stop_mode="touch",
+        max_hold_bars=12,
+    )
+    session = Session(
+        instrument=btc,
+        playbooks=(book,),
+        feed=LiveFeed(source, Timeframe.H1),
+        ledger=Ledger(seed_cash=Decimal(10_000)),
+    )
+    seed = TradeRecord(
+        trade_id="seed00000001",
+        playbook=book.attribution,
+        actor=Actor.SYSTEM,
+        direction=Direction.LONG,
+        placed_at=start + timedelta(hours=20),
+        opened_at=start + timedelta(hours=20),
+        entry=Decimal(800),
+        planned_stop=Decimal(700),
+        planned_target=Decimal(5000),
+        planned_first=Decimal(5000),
+        outcome=Outcome.OPEN,
+        cost_pct=Decimal("0.0015"),
+        contracts=3,
+    )
+    session.ledger.add(seed)
+    session._hold(seed)  # pyright: ignore[reportPrivateUsage]
+    net = _NoNetwork()
+    client = _client(state, net)
+    quotes = MarketDataProvider().adapter_for(Market.GATE)
+    orders = gateway.shadow_adapter(quotes, state)
+    orders._trade = client  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    runner = LiveRunner(session, cast_any(session.feed), cast_any(None), cast_any(quotes), orders)
+    runner.shadow = shadow
+    runner.observe_only = True
+    runner._revived_open = frozenset({seed.trade_id})  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    runner._log = _Log()  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    return runner, client, net
+
+
+def cast_any(value: object) -> Any:
+    """시험 조립용 — 타입 검사기에 "아무거나" 로 넘긴다."""
+    return value
+
+
+class TestSeededHoldings:
+    """🔴 심은 매매 때문에 그림자가 거래소에 쓰려 들지 않는다 · 실계좌 동작은 그대로다."""
+
+    async def _sweep(self, runner: Any) -> list[str]:
+        """대조 · 감사 ⑧ · 고아 이어받기 · 손절 확인 · 청산 복구 — 점검 루프가 부르는 쓰기 길."""
+        adopted: list[str] = []
+
+        async def adopt() -> bool:
+            adopted.append("adopt")
+            return True
+
+        runner.adopt = adopt
+        found = await runner.audit()
+        assert "ledger_mismatch" not in {f["code"] for f in found}
+        runner.__dict__["_mismatch_streak"] = 2  # 감사가 두 번 갈림을 봤다고 둔다
+        await runner.reconcile()
+        await runner._retry_adopt()  # pyright: ignore[reportPrivateUsage]
+        await runner._guard_stop()  # pyright: ignore[reportPrivateUsage]
+        await runner._recover_pending_exits()  # pyright: ignore[reportPrivateUsage]
+        return adopted
+
+    @pytest.mark.usefixtures("shadow_env")
+    async def test_seeded_holding_matches_the_state_file_and_writes_nothing(
+        self, state: Path
+    ) -> None:
+        runner, client, net = _seeded(state, shadow=True)
+        assert runner.shadow_trace() == ""  # 심은 매매는 스냅샷과 같다 — 대조가 그대로 본다
+        assert await runner.reconcile() is False  # 거래소도 3 계약 — 닫을 것이 없다
+        await self._sweep(runner)
+        assert client.refused == 0 and net.seen == []
+
+    @pytest.mark.usefixtures("shadow_env")
+    async def test_paper_exit_skips_reconcile_and_never_re_adopts(self, state: Path) -> None:
+        """종이 마감 청산 뒤: 상태 파일엔 아직 3 계약 — 고아로 다시 줍지 않고 쓰지도 않는다."""
+        from updown.orchestration.walkforward.ledger import Outcome
+
+        runner, client, net = _seeded(state, shadow=True)
+        held = runner._session.ledger.records[0]  # pyright: ignore[reportPrivateUsage]
+        done = held.closed(at=held.placed_at, price=Decimal(810), outcome=Outcome.TIME_EXIT)
+        runner._session.ledger.replace(done)  # pyright: ignore[reportPrivateUsage]
+        runner._session.release()  # pyright: ignore[reportPrivateUsage]
+        assert runner.shadow_trace() == f"paper_exit:{held.trade_id}"
+        adopted = await self._sweep(runner)
+        assert adopted == []
+        assert client.refused == 0 and net.seen == []
+        skipped = {p["where"] for e, p in _captured(runner) if e == "shadow_trace_skipped"}
+        assert skipped == {"reconcile", "retry_adopt", "audit_position"}
+
+    @pytest.mark.usefixtures("shadow_env")
+    async def test_paper_entry_is_a_trace_not_a_ghost(self, state: Path) -> None:
+        """종이 진입(상태 파일에 없는 보유): 대조가 "거래소가 닫았다" 를 찾으러 가지 않는다."""
+        from dataclasses import replace
+
+        runner, client, net = _seeded(state, shadow=True)
+        records = runner._session.ledger.records  # pyright: ignore[reportPrivateUsage]
+        records[0] = replace(records[0], trade_id="paper0000001")
+        assert runner.shadow_trace() == "paper_entry:paper0000001"
+        reads: list[str] = []
+        original = client.get_position
+
+        async def counted(contract: str) -> dict[str, Any]:
+            reads.append(contract)
+            return await original(contract)
+
+        client.get_position = counted  # type: ignore[method-assign]
+        assert await runner.reconcile() is False
+        assert reads == []  # 건너뛰었다 — 거래소를 읽지도 않는다
+        await self._sweep(runner)
+        assert client.refused == 0 and net.seen == []
+        skipped = [p["where"] for e, p in _captured(runner) if e == "shadow_trace_skipped"]
+        # 단계 · 까닭마다 한 번 — 30 초마다 다시 적지 않는다(대조는 두 번 불렸다)
+        assert sorted(skipped) == ["audit_position", "reconcile"]
+
+    @pytest.mark.usefixtures("shadow_env")
+    async def test_without_the_switch_nothing_is_skipped(self, state: Path) -> None:
+        """🔴 스위치가 꺼지면(실계좌 · 비상 관찰 전용) 흔적은 늘 빈 값 — 대조는 예전처럼 읽는다."""
+        from dataclasses import replace
+
+        runner, _, _ = _seeded(state, shadow=False)
+        records = runner._session.ledger.records  # pyright: ignore[reportPrivateUsage]
+        records[0] = replace(records[0], trade_id="paper0000001")
+        assert runner.shadow_trace() == ""
+        assert runner._shadow_skip("reconcile") is False  # pyright: ignore[reportPrivateUsage]
+        reads: list[str] = []
+
+        async def snapshot(instrument: object) -> dict[str, str]:
+            reads.append(str(instrument))
+            return {"size": "3"}
+
+        runner._orders.position_snapshot = snapshot  # pyright: ignore[reportPrivateUsage]
+        assert await runner.reconcile() is False
+        assert len(reads) == 1  # 예전처럼 거래소를 읽었다
+        assert [e for e, _ in _captured(runner) if e == "shadow_trace_skipped"] == []
+
+    def test_every_skip_sits_behind_the_trace(self) -> None:
+        """건너뛰기는 세 곳뿐이고 모두 `_shadow_skip` 뒤다 — 흔적이 빈 값이면 예전 길 그대로."""
+        from updown.orchestration.walkforward.live_runner import LiveRunner
+
+        source = inspect.getsource(LiveRunner)
+        assert source.count("self._shadow_skip(") == 3
+        trace = inspect.getsource(LiveRunner.shadow_trace)
+        assert 'if not getattr(self, "shadow", False):\n            return ""' in trace
+
+
+def _captured(runner: Any) -> list[tuple[str, dict[str, Any]]]:
+    """러너 로그를 갈아 끼운 기록(`_seeded` 뒤 `_log` 를 `_Log` 로)."""
+    return runner._log.lines  # pyright: ignore[reportPrivateUsage]
+
+
+class TestApiTraceFilter:
+    def test_only_traced_cells_are_dropped_and_noted_once(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from updown.apps.api import walkforward as wf
+        from updown.orchestration.reconcile import Finding
+
+        def runner(symbol: str, trace: str) -> Any:
+            return types.SimpleNamespace(
+                instrument=types.SimpleNamespace(
+                    market=types.SimpleNamespace(value="GATE"), symbol=symbol
+                ),
+                shadow_trace=lambda: trace,
+            )
+
+        monkeypatch.setattr(
+            wf,
+            "LIVE_RUNNERS",
+            {"a": runner("TAO_USDT", "paper_entry:x"), "b": runner("BTC_USDT", "")},
+        )
+        monkeypatch.setattr(wf, "_SHADOW_TRACES_NOTED", set[tuple[str, str]]())
+        found = [
+            Finding("reconcile_ghost_ledger", "GATE", "TAO_USDT", "error", "유령"),
+            Finding("reconcile_ghost_ledger", "GATE", "BTC_USDT", "error", "유령"),
+        ]
+        kept = wf._drop_shadow_traces(found)  # pyright: ignore[reportPrivateUsage]
+        assert [f.symbol for f in kept] == ["BTC_USDT"]
+        wf._drop_shadow_traces(found)  # pyright: ignore[reportPrivateUsage]
+        noted = wf._SHADOW_TRACES_NOTED  # pyright: ignore[reportPrivateUsage]
+        assert noted == {("GATE:TAO_USDT", "reconcile_ghost_ledger")}
+
+    def test_the_filter_runs_only_in_shadow(self) -> None:
+        """🔴 실계좌 대조는 이 거름을 안 지난다 — 스위치 뒤에만 있다."""
+        from updown.apps.api import walkforward as wf
+
+        source = inspect.getsource(wf.reconcile_once)
+        assert "if shadow_flag():\n        found = _drop_shadow_traces(found)" in source
+        assert source.count("_drop_shadow_traces") == 1
 
 
 # ── 5. 기동 ──────────────────────────────────────────────────────────
@@ -844,6 +1123,152 @@ class TestReportEvidence:
             handle.write(line + "\n")
         found = report.events(tmp_path / "api.jsonl", T0, T0.replace(hour=1))
         assert [item["event_type"] for item in found] == ["x"]
+
+    def test_exits_are_matched_by_symbol_entry_minute_and_leg(self, tmp_path: Path) -> None:
+        """청산 맞대기 — 같은 매매(종목 · 진입 분 · 다리)가 15 분 안에 같은 결과로 닫히면 같다."""
+        report = _script("shadow_report")
+        live = tmp_path / "trades.tsv"
+        live.write_text(
+            "\n".join(
+                [
+                    _trade_line("r1", "ADA_USDT", "x1", closed="2026-12-07T00:00:21Z"),
+                    _trade_line("r1", "SUI_USDT", "x2", closed="2026-12-07T00:00:30Z"),
+                    _trade_line("r1", "LINK_USDT", "x3", closed="2026-12-07T02:10:00Z"),
+                    _trade_line("r1", "BNB_USDT", "x4"),  # 열린 매매 — 청산이 아니다
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        symbols = {"ADA_USDT", "SUI_USDT", "LINK_USDT", "BNB_USDT"}
+        live_exits = report.exits_live(
+            live, T0 - timedelta(hours=1), T0 + timedelta(hours=3), symbols
+        )
+        assert set(live_exits) == {
+            ("ADA_USDT", "2026-12-04T23:55", "leg_a"),
+            ("SUI_USDT", "2026-12-04T23:55", "leg_a"),
+            ("LINK_USDT", "2026-12-04T23:55", "leg_a"),
+        }
+
+        def paper_exit(symbol: str, closed: str, outcome: str = "마감 청산") -> dict[str, Any]:
+            return _event(
+                "shadow_paper_exit",
+                0,
+                symbol=symbol,
+                leg="leg_a@0.2.0",
+                placed_at="2026-12-04T23:55:00+00:00",
+                closed_at=closed,
+                outcome=outcome,
+            )
+
+        shadow = report.exits_shadow(
+            [
+                paper_exit("ADA_USDT", "2026-12-06T23:55:00+00:00"),  # 26 초 + 5 분 — 같다
+                paper_exit("SUI_USDT", "2026-12-06T23:55:00+00:00", outcome="손절"),  # 결과 다름
+                paper_exit("BNB_USDT", "2026-12-06T23:55:00+00:00"),  # 실계좌는 아직 보유
+            ]
+        )
+        rows = report.exit_rows(shadow, live_exits)
+        assert [row.split(" | ")[0].strip("| ") for row in rows] == [
+            "BNB_USDT",
+            "LINK_USDT",
+            "SUI_USDT",
+        ]
+
+
+def _trade_line(run: str, symbol: str, trade: str, *, closed: str = "") -> str:
+    """`trades.tsv` 한 줄(`live_review_dump.sh` 2) 열 순서 · 26 칸)."""
+    cells = [""] * 26
+    cells[0], cells[1], cells[2], cells[3] = run, symbol, "pb1", trade
+    cells[4], cells[5], cells[6], cells[7] = "leg_a@0.2.0", "롱", "마감 청산", "시스템"
+    cells[8], cells[9], cells[10] = "2026-12-04T23:55:00Z", "2026-12-04T23:55:00Z", closed
+    cells[11], cells[13], cells[14], cells[15] = "0.40", "0.36", "0.45", "6"
+    cells[18], cells[24] = "20", "[]"
+    if not closed:
+        cells[6] = "보유중"
+    return "\t".join(cells)
+
+
+class TestSeedScript:
+    """🔴 열린 매매 심기 — 스냅샷에서 읽은 것이 DB 에 같게 들었나(`compare_seed`)."""
+
+    def _snapshot(self, tmp_path: Path) -> Path:
+        snap = tmp_path / "trades.tsv"
+        snap.write_text(
+            "\n".join(
+                [
+                    _trade_line("r1", "ADA_USDT", "aaaaaaaa0001"),
+                    _trade_line("r2", "SUI_USDT", "bbbbbbbb0002", closed="2026-12-05T00:00:00Z"),
+                    _trade_line("r9", "XRP_USDT", "cccccccc0003"),  # 펀드 밖 판 — 안 심는다
+                    "\t".join(_trade_line("r1", "LINK_USDT", "dddddddd0004").split("\t")[:25]),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return snap
+
+    def test_only_open_trades_of_seeded_runs(self, tmp_path: Path) -> None:
+        seed = _script("shadow_seed")
+        found = seed.open_trades(self._snapshot(tmp_path), {"r1", "r2"})
+        assert [(t["symbol"], t["contracts"]) for t in found] == [
+            ("ADA_USDT", 20),
+            ("LINK_USDT", 20),
+        ]
+        assert found[1]["contract_adjust"] is None  # 옛 덤프(25 칸)도 읽는다
+        assert found[0]["evidence"] == [] and found[0]["planned_target"] == "0.45"
+
+    def test_first_target_comes_from_the_named_take_profit(self, tmp_path: Path) -> None:
+        seed = _script("shadow_seed")
+        trade = seed.open_trades(self._snapshot(tmp_path), {"r1"})[0]
+        orders = [
+            {"text": "t-abcdef-aaaaaaaa-tp-2", "price": "0.45"},
+            {"text": "t-abcdef-aaaaaaaa-tp-1", "price": "0.42"},
+        ]
+        assert seed.planned_first_of(trade, orders) == "0.42"
+        assert seed.planned_first_of(trade, orders[:1]) == "0.45"  # 1 차가 없으면 목표
+
+    def test_compare_seed_catches_each_kind_of_drift(self, tmp_path: Path) -> None:
+        seed = _script("shadow_seed")
+        trades = seed.open_trades(self._snapshot(tmp_path), {"r1"})
+        runs = [{"id": "r1", "margin_budget": "50"}]
+        positions = [
+            {"contract": "ADA_USDT", "size": 20},
+            {"contract": "LINK_USDT", "size": 20},
+            {"contract": "HYPE_USDT", "size": 2},
+        ]
+        db_runs = [("r1", "50")]
+        db_trades = [
+            (t["run_id"], t["symbol"], t["playbook"], t["placed_at"], t["contracts"])
+            for t in trades
+        ]
+        problems, notes = seed.compare_seed(db_runs, db_trades, runs, trades, positions)
+        assert problems == [] and len(notes) == 1 and "HYPE_USDT" in notes[0]
+
+        stale = seed.compare_seed([*db_runs, ("old", "9")], db_trades, runs, trades, positions)[0]
+        assert any("열린 판이 다르다" in p for p in stale)
+        assert any("저장 예산 합" in p for p in stale)
+        missing = seed.compare_seed(db_runs, db_trades[:1], runs, trades, positions)[0]
+        assert any("열린 매매가 다르다" in p for p in missing)
+        short = [{"contract": "ADA_USDT", "size": 10}, {"contract": "LINK_USDT", "size": 20}]
+        assert any(
+            "ADA_USDT" in p for p in seed.compare_seed(db_runs, db_trades, runs, trades, short)[0]
+        )
+
+    def test_half_taken_leaves_half_the_contracts(self, tmp_path: Path) -> None:
+        """반익을 거둔 매매는 계약 - 계약 // 2 — 러너 `_half_closed` 와 같은 셈."""
+        seed = _script("shadow_seed")
+        trades = seed.open_trades(self._snapshot(tmp_path), {"r1"})[:1]
+        trades[0]["half_at"] = "2026-12-05T04:00:00Z"
+        db_trades = [("r1", "ADA_USDT", trades[0]["playbook"], trades[0]["placed_at"], 20)]
+        problems, _ = seed.compare_seed(
+            [("r1", "50")],
+            db_trades,
+            [{"id": "r1", "margin_budget": "50"}],
+            trades,
+            [{"contract": "ADA_USDT", "size": 10}],
+        )
+        assert problems == []
 
 
 # ── 10. 산출물 보관 ──────────────────────────────────────────────────
