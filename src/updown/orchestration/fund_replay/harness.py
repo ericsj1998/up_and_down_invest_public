@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import random
 from bisect import bisect_right
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
 from datetime import UTC, date, datetime, timedelta
@@ -72,11 +73,12 @@ from updown.orchestration.walkforward.ref_inputs import (
     washed_rule_of,
 )
 from updown.orchestration.walkforward.sealed import SealBreachError
+from updown.orchestration.walkforward.session import between_marks
 from updown.orchestration.walkforward.venue_inputs import venue_bars_of
 from updown.portfolio.performance import TwrLedger
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Generator, Sequence
 
     from updown.common.domain.announcement import Announcement
     from updown.common.domain.candle import Candle
@@ -87,6 +89,51 @@ if TYPE_CHECKING:
 
 HOUR = timedelta(hours=1)
 FOUR = timedelta(hours=4)
+QUARTER = timedelta(minutes=15)
+"""봉 사이 시계(`marks`)의 눈금 — 재현이 가진 가장 잔 봉(15 분) · 거래소 상주 주문도 이 간격."""
+
+
+class MarkFeed:
+    """봉 사이 시계의 급전 보기 — 실계좌 급전과 같은 꼴 (T1224 ③).
+
+    실계좌 러너는 봉 사이(:15 · :30 · :45)에 세션 커서를 걷는 축 마감에 둔 채 **받은 봉**(관측)만
+    늘려 `step_early(sub_at)` 를 부른다. 봉인 급전은 관측 = 판정(커서까지)이라 그 꼴을 낼 수
+    없어서, 이 보기가 판정(`judged`)은 커서(걷는 축 마감)까지 · 관측(`observed`)은 시계 시각까지
+    내준다. 봉인 급전의 커서는 하니스가 시계 시각으로 잠깐 옮겨 두고(봉인 검사는 그대로) 이
+    보기의 `cursor` 는 옛 커서를 말한다 — `_sub_enter` 의 "커서 < 봉 시각 < 커서 + 축" 검사가
+    실계좌와 같게 선다. `entry` 는 실계좌 급전의 걷는 축(`LiveFeed.entry`)과 같은 뜻이다.
+    """
+
+    def __init__(self, feed: Any, cursor: datetime, axis: Timeframe) -> None:
+        """보기를 만든다.
+
+        Args:
+            feed: 판 세션의 급전(창 상한 감싸개 · 봉인 급전).
+            cursor: 판 커서(걷는 축 마감 · 판정 끝).
+            axis: 판 걷는 축.
+        """
+        self._feed = feed
+        self._cursor = cursor
+        self.entry = axis
+
+    @property
+    def cursor(self) -> datetime:
+        """판정 시계 — 걷는 축 마감(봉 사이에는 안 움직인다 · 실계좌와 같다)."""
+        return self._cursor
+
+    def judged(self, frame: Timeframe, *, at: datetime | None = None) -> Sequence[Candle]:
+        """판정 창 — 커서까지 닫힌 봉(실계좌 `judged` 와 같다)."""
+        return cast(
+            "Sequence[Candle]", self._feed.judged(frame, at=self._cursor if at is None else at)
+        )
+
+    def observed(self, frame: Timeframe) -> Sequence[Candle]:
+        """관측 창 — 시계 시각까지 닫힌 봉(실계좌가 받은 봉과 같다)."""
+        return cast("Sequence[Candle]", self._feed.observed(frame))
+
+    def __getattr__(self, name: str) -> object:
+        """나머지(축 목록 · 끝 여부 …)는 판 급전 그대로."""
+        return getattr(self._feed, name)
 
 
 def marked_pnl(record: TradeRecord, mark: Decimal) -> Decimal:
@@ -294,6 +341,7 @@ class FundReplay:
         live_walk: bool = False,
         venue: Mapping[str, VenueSeries] | None = None,
         rank_refs: Callable[[str, Timeframe, datetime], Decimal | None] | None = None,
+        marks: bool = False,
     ) -> None:
         """걸음을 준비한다.
 
@@ -339,6 +387,11 @@ class FundReplay:
                 없으면 점수 없음(맨 뒤 · 실계좌 "못 받으면 맨 뒤"). None 이면 받을 길이 없다 —
                 그 선언이 있으면 시작 점검이 막고(`allow_unknown_inputs` 로만 돈다), 그때 창
                 밖인 판은 차례에서 뺀다(씨앗 자리 그대로 · `rank_stats` 에 센다).
+            marks: 실계좌 봉 사이 시계(T1224 ③) — 판은 걷는 축 마감에만 `step()` 하고, 그
+                사이에는 판마다 러너와 같은 시각(`session.between_marks` · 조기 분 · 짧은 축 봉
+                마감)에 `step_early(sub_at)` 만 한다(`MarkFeed` 보기로 · 실계좌 꼴). 가격 축이 있는
+                판은 15 분마다 거래소에 걸어 둔 주문(`Session.settle_resident`)을 본다 — 실계좌는
+                거래소가 집행한다. 시계 눈금은 15 분. 기본 거짓 = 옛 걸음(지난 재현 숫자 그대로).
 
         Raises:
             ReplayInputError: 판의 매매법이 선언한 문의 입력이 없을 때(`allow_unknown_inputs` 거짓).
@@ -367,6 +420,10 @@ class FundReplay:
         self._coin_times: dict[str, list[datetime]] = {}
         self._venue = venue
         self._rank_refs = rank_refs
+        self._marks = marks
+        self.mark_stats: dict[str, int] = {}
+        """봉 사이 시계 셈(T1224 ③) — `early`(조기 분 걸음) · `sub`(짧은 축 봉 걸음) · `opened`(그
+        걸음에 든 매매) · `resident`(거래소 상주 주문으로 닫힌 매매)."""
         self.rank_stats: dict[str, int] = {}
         """같은 봉 차례 깔때기(T1165) — `ranked`(차례를 편 시각) · `reordered`(씨앗 차례와
         달라짐) · `ref_window`(앞 종가를 판 봉 창에서) · `ref_table`(과거 표에서) ·
@@ -658,6 +715,8 @@ class FundReplay:
         if not self._allow_unknown:
             self.check_inputs(start, end)
         tick = min([HOUR, *(timedelta(minutes=b.minutes) for b in self.boards)])
+        if self._marks:
+            tick = min(tick, QUARTER)
         t = start
         while t < end:
             t += tick
@@ -673,6 +732,9 @@ class FundReplay:
             due = [b for b in self.boards if of_day % b.minutes == 0]
             self._rnd.shuffle(due)
             due = self._rank_due(due, t)
+            if self._marks:
+                # T1224 ③ — 거래소에 걸어 둔 주문은 봉 안에서 집행된다(걷는 판은 `_settle` 이 본다).
+                self._resident(t, due)
             for board in due:
                 if self._membership is not None:
                     allowed = self._membership(board.symbol, t)
@@ -690,7 +752,9 @@ class FundReplay:
                 # T1060 — 실계좌 걸음 꼴: 판 축(4H) 사이 정시엔 러너의 봉 사이 시계와 같은 점검만
                 for board in self.boards:
                     if board.minutes > 60 and of_day % board.minutes != 0:
-                        self._between(board, t)
+                        self._between(board, t, entries=not self._marks)
+            if self._marks:
+                self._mark_steps(t, due)
             if on_hour and t.hour % 4 == 0:
                 self.coordinator.tick()
             if on_hour and t.hour == 0:
@@ -826,7 +890,7 @@ class FundReplay:
         finally:
             inner._cursor = saved  # pyright: ignore[reportAttributeAccessIssue]
 
-    def _between(self, board: ReplayBoard, t: datetime) -> None:
+    def _between(self, board: ReplayBoard, t: datetime, *, entries: bool = True) -> None:
         """축 사이 정시 — 실계좌 러너의 봉 사이 시계와 같은 일만 한다 (T1060 · `FR_WALK=live`).
 
         실계좌는 판 축(첫 다리 축) 마감에만 걷고, 그 사이 정시에는 잠그기 점검(`_hour_step` →
@@ -836,12 +900,28 @@ class FundReplay:
 
         봉인 급전은 커서까지의 봉만 내므로 그 시각까지 잠깐 커서를 옮겨 읽고 되돌린다 — 그 시각에
         닫힌 봉만 본다(앞보기 아님 · 되감기 시계가 그 시각이다).
+
+        Args:
+            board: 판.
+            t: 시계 시각(정시).
+            entries: 짧은 축 다리 진입(`step_early`)까지 하나. 봉 사이 시계(`marks`)가 켜져
+                있으면 그 진입은 `_mark_steps` 가 실계좌 꼴로 하므로 여기서는 점검만 한다(T1224 ③).
+
+        Note:
+            🔴 T1224 ③ 에서 찾은 결함(옛 꼴 그대로 둔다 · 지난 숫자를 다시 내려고): 여기
+            `step_early(t)` 는 봉인 급전에 걷는 축(`entry`)이 없어 `_sub_enter` 가 바로 돌아가고,
+            있더라도 커서를 `t` 로 옮긴 뒤라 "커서 < 봉 시각" 검사가 거짓이다 — 짧은 축 다리
+            진입이 한 번도 안 돈다. 실계좌 꼴은 `marks` 로 걷는다.
         """
         s = board.session
         lock = s.lock_due()
         add = s.open_add_due(t)
-        sub = interval(Timeframe.H1) < timedelta(minutes=board.minutes) and any(
-            interval(book.timeframe) < timedelta(minutes=board.minutes) for book in s.playbooks
+        sub = (
+            entries
+            and interval(Timeframe.H1) < timedelta(minutes=board.minutes)
+            and any(
+                interval(book.timeframe) < timedelta(minutes=board.minutes) for book in s.playbooks
+            )
         )
         if not (lock or add or sub):
             return
@@ -869,6 +949,110 @@ class FundReplay:
         finally:
             inner._cursor = saved  # pyright: ignore[reportAttributeAccessIssue]
         self._after_step(board, t)
+
+    @contextmanager
+    def _marked(self, board: ReplayBoard, t: datetime) -> Generator[bool, None, None]:
+        """그 판 세션이 시각 `t` 를 실계좌 봉 사이처럼 보게 한다(`MarkFeed`) — 빠져나가면 되돌린다.
+
+        Args:
+            board: 판.
+            t: 시계 시각(판 커서보다 뒤 · 걷는 축 한 걸음 안).
+
+        Yields:
+            보기를 끼웠으면 참. 판 커서가 이미 `t` 이상 · 봉인이 끝난 판이면 거짓(아무것도 안 바꿈).
+        """
+        s = board.session
+        feed = s.feed
+        inner = getattr(feed, "_inner", feed)
+        saved = cast("datetime", inner._cursor)  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+        if t <= saved or getattr(inner, "finished", False):
+            yield False
+            return
+        inner._cursor = t  # pyright: ignore[reportAttributeAccessIssue]
+        s.feed = cast("Any", MarkFeed(feed, saved, s.step_frame))
+        try:
+            yield True
+        finally:
+            s.feed = feed
+            inner._cursor = saved  # pyright: ignore[reportAttributeAccessIssue]
+
+    def _mark_of(
+        self, board: ReplayBoard, t: datetime
+    ) -> tuple[bool, tuple[Timeframe, ...]] | None:
+        """시각 `t` 가 그 판의 봉 사이 시각인가 — 실계좌 러너 `_between_marks` 와 같은 셈.
+
+        Returns:
+            (조기 분인가 · 그 시각에 봉이 닫히는 짧은 축들). 봉 사이 시각이 아니면 None.
+        """
+        s = board.session
+        frames = tuple(s.feed.timeframes)
+        now = t.timestamp()
+        mark, early, due = between_marks(s.playbooks, s.step_frame, frames, now - 1)
+        if mark != now:
+            return None
+        return early, due
+
+    def _resident(self, t: datetime, due: Sequence[ReplayBoard]) -> None:
+        """거래소에 걸어 둔 주문을 방금 닫힌 15 분 봉으로 본다 (T1224 ③).
+
+        강제청산 · 닿음 손절 · 목표 지정가뿐이다(`Session.settle_resident`). 이 시각에 걷는 판은
+        `step()` 의 `_settle` 이 같은 봉을 보므로 뺀다. 가격 축이 없는 판(걷는 축 봉으로 체결을 보는
+        판)은 아무것도 안 한다.
+        """
+        stepping = {id(b) for b in due}
+        for board in self.boards:
+            s = board.session
+            if id(board) in stepping or s.price_frame is None or not s.positions:
+                continue
+            with self._marked(board, t) as ok:
+                closed = s.settle_resident() if ok else ()
+            if closed:
+                self.mark_stats["resident"] = self.mark_stats.get("resident", 0) + len(closed)
+                self._after_step(board, t)
+
+    def _mark_steps(self, t: datetime, due: Sequence[ReplayBoard]) -> None:
+        """봉 사이 시각의 판들 — 실계좌 `_keep_early_clock` 처럼 그 판의 진입만 본다 (T1224 ③).
+
+        조기 분(`early_entry.minute`)이거나 짧은 축 봉이 닫힌 시각이면 `step_early(sub_at)` 를
+        부른다(`sub_at` = 짧은 축 봉이 닫혔으면 그 시각 · 아니면 None). 판 차례는 씨앗으로 섞고
+        같은 봉 차례(`_rank_due` · 조기 분만)를 얹는다 — 실계좌는 도착 차례 + 조기 줄이다.
+        """
+        stepping = {id(b) for b in due}
+        found: dict[int, tuple[bool, tuple[Timeframe, ...]]] = {}
+        order: list[ReplayBoard] = []
+        for board in self.boards:
+            if id(board) in stepping:
+                continue
+            mark = self._mark_of(board, t)
+            if mark is None:
+                continue
+            found[id(board)] = mark
+            order.append(board)
+        if not order:
+            return
+        self._rnd.shuffle(order)
+        order = self._rank_due(order, t)
+        for board in order:
+            _early, frames = found[id(board)]
+            sub_at = t if frames else None
+            s = board.session
+            if self._membership is not None:
+                allowed = self._membership(board.symbol, t)
+                if s.entry_legs != allowed:
+                    s.entry_legs = allowed
+            self._halt_if_exhausted(board, t)
+            self._inject_announcements(board, t)
+            self._inject_lock(board, t)
+            self._inject_venue(board, t)
+            with self._marked(board, t) as ok:
+                shot = s.step_early(sub_at) if ok else None
+            if shot is None:
+                continue
+            key = "early" if sub_at is None else "sub"
+            self.mark_stats[key] = self.mark_stats.get(key, 0) + 1
+            if shot.opened is not None:
+                self.mark_stats["opened"] = self.mark_stats.get("opened", 0) + 1
+            self._after_step(board, t)
 
     def open_value(self) -> Decimal:
         """지금 열린 매매 전부의 평가 손익 — 코인 판(마지막 닫힌 봉 종가) + 엔진 다리 몫 (T971).

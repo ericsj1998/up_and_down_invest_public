@@ -158,7 +158,13 @@ from updown.orchestration.walkforward.ref_inputs import (
     ref_warm_extra,
     washed_rule_of,
 )
-from updown.orchestration.walkforward.session import STEP_FRAME, Session, sub_frames
+from updown.orchestration.walkforward.session import (
+    STEP_FRAME,
+    Session,
+    between_marks,
+    sub_frames,
+    walkable_sub_frames,
+)
 from updown.orchestration.walkforward.store import RunStore
 from updown.orchestration.walkforward.venue_inputs import (
     VenueCache,
@@ -5277,12 +5283,8 @@ class LiveRunner:
         Returns:
             짧은 축부터. 급전에 없는 축 · 걷는 축 봉을 고르게 못 나누는 축은 뺀다(시계가 경고한다).
         """
-        entry = interval_seconds(self.entry)
-        return tuple(
-            frame
-            for frame in sub_frames(self._session.playbooks, self.entry)
-            if frame in self._feed.timeframes and entry % interval_seconds(frame) == 0
-        )
+        # T1224 ③ — 펀드 재현 하니스와 같은 함수 하나(`session.walkable_sub_frames`).
+        return walkable_sub_frames(self._session.playbooks, self.entry, self._feed.timeframes)
 
     def _between_marks(self, now: float) -> tuple[float, bool, tuple[Timeframe, ...]]:
         """지금 뒤 **가장 가까운 봉 사이 판정 시각** (T973 · T814).
@@ -5297,34 +5299,10 @@ class LiveRunner:
         Note:
             조기 진입은 선언한 분(매시 N 분), 짧은 축 다리는 그 축 봉이 닫히는 시각 가운데 걷는
             축 마감과 **안 겹치는** 것만이다 — 겹치는 시각은 마감 걸음이 그 봉을 본다.
+
+            T1224 ③ — 셈은 `session.between_marks` 하나다(펀드 재현 하니스가 같은 함수로 걷는다).
         """
-        minutes = sorted(
-            {
-                book.early_entry.minute
-                for book in self._session.playbooks
-                if book.early_entry is not None
-            }
-        )
-        hour = now - now % 3600
-        found: dict[float, list[Timeframe]] = {}
-        early: set[float] = set()
-        for base in (hour, hour + 3600):
-            for minute in minutes:
-                at = base + minute * 60
-                if at > now:
-                    early.add(at)
-                    found.setdefault(at, [])
-        entry = interval_seconds(self.entry)
-        for frame in self._sub_frames():
-            span = interval_seconds(frame)
-            at = now - now % span + span
-            while at % entry == 0:
-                at += span
-            found.setdefault(at, []).append(frame)
-        if not found:
-            return float("inf"), False, ()
-        mark = min(found)
-        return mark, mark in early, tuple(found[mark])
+        return between_marks(self._session.playbooks, self.entry, self._feed.timeframes, now)
 
     async def _keep_early_clock(self) -> None:
         """봉 사이에 볼 것이 있는 판을 **정해진 시각에 깨운다** (T814 · T345 · T973).

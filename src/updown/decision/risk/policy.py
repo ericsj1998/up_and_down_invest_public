@@ -199,6 +199,17 @@ class RiskSettings:
 
     ⛔ 여기가 유일한 자리다 — 룰 설정 · 매매법 선언에 두지 않는다(β 와 같은 이유).
     """
+    entry_try_next_candidate: bool = False
+    """한 종목 한 걸음에서 앞 후보가 **그 후보만의 문**에 막히면 다음 후보를 시도하나 (T1224 ④).
+
+    거짓(기본) = 첫 후보만 시도하고 뒤 후보는 `shadowed_by_first` 로 남긴다(지금까지의 동작 ·
+    지난 재현 · 판 숫자가 그대로 나온다). 참이면 세션이 뒤 후보까지 차례로 본다 — 한 걸음 한
+    기록 · 걸음 전체를 막는 펀드 문(자리 · 정지 · 브레이크)은 그대로다
+    (`Session.try_next_candidate`).
+
+    ⛔ 매매법 선언이 아니라 여기 둔다 — 다리 하나의 성질이 아니라 한 종목 세션이 후보들을 어떻게
+    고르는가(펀드 전체 동작)라서다. 실계좌에서 켜는 것은 배포 때 사용자 확인.
+    """
     leverage_needing_stop_cap: Decimal = Decimal(3)
     """이 배율을 **넘으면** β 없이 못 간다 — `require_stop_cap()` 이 강제한다.
 
@@ -385,6 +396,27 @@ def _decimal(value: object, field: str) -> Decimal:
         raise RiskConfigError(f"{field} 를 수로 읽을 수 없다: {value!r}") from exc
 
 
+def _flag(value: object, field: str) -> bool:
+    """켜고 끄는 칸을 읽는다 — 없으면 거짓, YAML 참 · 거짓만 받는다 (T1224 ④).
+
+    Args:
+        value: YAML 값. 칸이 없으면 None.
+        field: 오류 메시지용 칸 이름.
+
+    Returns:
+        읽은 값. 없으면 거짓(지금까지의 동작).
+
+    Raises:
+        RiskConfigError: 참 · 거짓이 아닌 값(`"false"` 문자열 · 0 · 1 등). 따옴표 친 `"false"` 를
+            참으로 읽으면 끈 줄 알았던 스위치가 켜진다 — 조용히 해석하지 않는다(절대 규칙 #8).
+    """
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise RiskConfigError(f"{field} 는 true · false 여야 한다 — 받은 값: {value!r}")
+    return value
+
+
 def parse_settings(raw: Mapping[str, object]) -> RiskSettings:
     """파싱된 매핑에서 설정을 만든다.
 
@@ -484,6 +516,9 @@ def parse_settings(raw: Mapping[str, object]) -> RiskSettings:
             None
             if raw.get("merged_liq_buffer_ratio") is None
             else _decimal(raw["merged_liq_buffer_ratio"], "merged_liq_buffer_ratio")
+        ),
+        entry_try_next_candidate=_flag(
+            raw.get("entry_try_next_candidate"), "entry_try_next_candidate"
         ),
         leverage_needing_stop_cap=_decimal(
             raw.get("leverage_needing_stop_cap", "3"), "leverage_needing_stop_cap"

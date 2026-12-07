@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -87,7 +88,7 @@ from updown.decision.risk.take_profit import r_multiple_target
 from updown.decision.risk.trail_after import trail_after_r_stop
 from updown.decision.sizing import DEFAULT_LEVERAGE_CAP, capped_stop, protect_stop, size_for
 from updown.marketdata.ingest.delta_store import load_bar_deltas
-from updown.marketdata.ingest.timeframes import interval
+from updown.marketdata.ingest.timeframes import interval, interval_seconds
 from updown.orchestration.playbook_run import Proposal, major_trend, propose
 from updown.orchestration.walkforward.feed_protocol import Feed
 from updown.orchestration.walkforward.fill_protocol import Filler
@@ -110,7 +111,7 @@ from updown.orchestration.walkforward.ledger import (
 from updown.orchestration.walkforward.order_mapping import has_real_target
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator, Sequence
+    from collections.abc import Generator, Iterable, Iterator, Sequence
 
     from updown.common.domain.reports import Indicators
     from updown.common.domain.trend import TrendState
@@ -438,7 +439,12 @@ class BlockedCandidate:
             `entry_hold`) · 규칙 문은 깔때기 칸 이름 그대로(`gate:bar_tilt` · `gate:sma_tilt` ·
             `gate:ref_regime_tilt` · `gate:ref_dist_tilt` · `gate:ref_vol_off` ·
             `gate:fresh_close` · `vol_unknown`) · `stop_past_liq`(손절이 청산 밖 · T826 7 ②) ·
-            `shadowed_by_first`(같은 걸음 앞 후보에 가려 시도조차 안 됨 · T1224).
+            계획 검사(`plan_fault` 진입가가 손절을 넘음 · `stop_too_tight` 손절 하한 ·
+            `merged_liq` 합친 청산가 · T1224 ④) ·
+            `shadowed_by_first`(같은 걸음 앞 후보에 가려 시도조차 안 됨 · 다음 후보 시도 꺼짐 ·
+            T1224) · 다음 후보 시도가 켜졌을 때(T1224 ④) `shadowed_by_entry`(앞 후보가 들었거나
+            지정가를 걸어 이 걸음이 끝남) · `shadowed_by_step_gate`(앞 후보가 걸음 전체를 막는 펀드
+            문에 막힘 — 물어도 같은 답이라 안 물었다).
         entry: 계획 진입가. 모르면 None.
         stop: 계획 손절가. 계산 전에 막혔으면 None.
         exposure: 그 자리에 쓰려던 노출(명목/증거금). 크기를 재기 전에 막혔으면 None.
@@ -584,6 +590,77 @@ def sub_frames(books: Sequence[Playbook], axis: Timeframe) -> tuple[Timeframe, .
     return tuple(sorted(found, key=interval))
 
 
+def walkable_sub_frames(
+    books: Sequence[Playbook], axis: Timeframe, frames: Iterable[Timeframe]
+) -> tuple[Timeframe, ...]:
+    """봉 사이 시계가 **실제로 깨울 수 있는** 짧은 축 (T973 · T1224 ③ · 순수).
+
+    Args:
+        books: 판에 실은 매매법들.
+        axis: 판이 걷는 축(`board_axis`).
+        frames: 급전이 들고 있는 축들.
+
+    Returns:
+        `sub_frames` 가운데 급전에 있고 걷는 축 봉을 고르게 나누는 축(짧은 축부터).
+
+    Note:
+        실계좌 러너(`LiveRunner._sub_frames`)와 펀드 재현 하니스가 **이 함수 하나**로 정한다 —
+        재현이 자기 꼴로 걸어 실계좌에 없는 걸음이 생긴 일(T1224 ③ · 핵심 판 15 분 걸음)을 막는다.
+    """
+    entry = interval_seconds(axis)
+    have = set(frames)
+    return tuple(
+        frame
+        for frame in sub_frames(books, axis)
+        if frame in have and entry % interval_seconds(frame) == 0
+    )
+
+
+def between_marks(
+    books: Sequence[Playbook], axis: Timeframe, frames: Iterable[Timeframe], now: float
+) -> tuple[float, bool, tuple[Timeframe, ...]]:
+    """지금 뒤 **가장 가까운 봉 사이 판정 시각** (T973 · T814 · T1224 ③ · 순수).
+
+    Args:
+        books: 판에 실은 매매법들.
+        axis: 판이 걷는 축(`board_axis`).
+        frames: 급전이 들고 있는 축들.
+        now: 지금(유닉스 초).
+
+    Returns:
+        (시각 · 조기 진입을 볼 분인가 · 그 시각에 봉이 닫히는 짧은 축들). 볼 것이 없는 판이면
+        시각이 무한대다.
+
+    Note:
+        조기 진입은 선언한 분(매시 N 분), 짧은 축 다리는 그 축 봉이 닫히는 시각 가운데 걷는
+        축 마감과 **안 겹치는** 것만이다 — 겹치는 시각은 마감 걸음이 그 봉을 본다.
+
+        🔴 실계좌 러너(`LiveRunner._between_marks`)의 몸통을 옮긴 것이다(값 · 차례 한 글자도 같음).
+        펀드 재현 하니스가 같은 함수를 불러 실계좌와 같은 꼴로 걷는다(T1224 ③).
+    """
+    minutes = sorted({book.early_entry.minute for book in books if book.early_entry is not None})
+    hour = now - now % 3600
+    found: dict[float, list[Timeframe]] = {}
+    early: set[float] = set()
+    for base in (hour, hour + 3600):
+        for minute in minutes:
+            at = base + minute * 60
+            if at > now:
+                early.add(at)
+                found.setdefault(at, [])
+    entry = interval_seconds(axis)
+    for frame in walkable_sub_frames(books, axis, frames):
+        span = interval_seconds(frame)
+        at = now - now % span + span
+        while at % entry == 0:
+            at += span
+        found.setdefault(at, []).append(frame)
+    if not found:
+        return float("inf"), False, ()
+    mark = min(found)
+    return mark, mark in early, tuple(found[mark])
+
+
 def signal_bar(rows: Sequence[Candle], tick: Candle, frame: Timeframe) -> Candle:
     """체결 봉 시각까지 닫힌 진입 TF 의 마지막 봉 — 크기 기울이기의 돌파봉 (T336 · 순수).
 
@@ -631,6 +708,50 @@ def confirm_after_entry(
     span = interval(frame)
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
     return confirm.ts >= epoch + ((opened_at - epoch) // span) * span
+
+
+STEP_WIDE_GATE_CODES = frozenset(
+    {"slots", "day_halt", "entry_log", "entry_limit", "peer_open", "fund_dd", "brake"}
+)
+"""**한 문을 같이 쓰는 펀드**에서 후보와 무관하게 걸음 전체를 막는 펀드 문 사유 (T1224 ④).
+
+`orchestration/rebalancer/gate.SlotGate.grant` 의 사유 가운데 묻는 후보(다리 · 크기 · 손절)를 안
+보고 펀드 상태만으로 답하는 것이다 — 자리(`slots`) · 그날 연속 손절 정지(`day_halt`) · 진입 수
+상한과 그 기록(`entry_limit` · `entry_log`) · 짝 다리 몰림(`peer_open`) · 펀드 낙폭 끔(`fund_dd`) ·
+브레이크 흡수(`brake` · 배수 0). 크기에 달린 `notional` 과 손절 폭에 달린 `cluster_risk` ·
+`risk_guard` · `risk_log` 는 후보마다 답이 달라 여기 없다.
+"""
+
+
+def gate_block_is_step_wide(code: str, *, per_leg: bool) -> bool:
+    """펀드 문 막힘이 **걸음 전체**인가 — 다음 후보를 시도해도 같은 답인가 (T1224 ④ · 순수).
+
+    Args:
+        code: 펀드 문이 낸 사유(`Grant.blocked`).
+        per_leg: 문이 다리마다 따로인가(`LegGate` · `grant_for` · `grant_stop_for` 로 물었다).
+
+    Returns:
+        다리마다 문이면 늘 거짓 — 자리 · 정지 · 브레이크까지 **그 다리의 문** 상태다(다른
+        다리는 자기 문으로 다시 묻는다 · 연구 엔진은 다리마다 따로 든다). 한 문이면
+        `STEP_WIDE_GATE_CODES` 만 참.
+    """
+    return not per_leg and code in STEP_WIDE_GATE_CODES
+
+
+class _Tried(Enum):
+    """후보 하나를 시도한 결과 가운데 "든 기록" 이 아닌 것 (T1224 ④ · `Session._enter_one`).
+
+    Attributes:
+        NEXT: 그 후보만의 문(보류 · 크기 문 · 다리 펀드 문 · 계획 검사)에 막혔다 — 같은 걸음의
+            다음 후보를 봐도 된다. 막힌 길은 원장 · 거래소에 아무것도 안 남긴다(세기 · 기록뿐).
+        BID: 지정가를 걸었다(`_bid` · 대기 주문이 생겼다) — 이 걸음은 끝났다.
+        STEP_GATE: 걸음 전체를 막는 펀드 문(`gate_block_is_step_wide`)에 막혔다 — 뒤 후보도 같은
+            답이라 묻지 않는다.
+    """
+
+    NEXT = "next"
+    BID = "bid"
+    STEP_GATE = "step_gate"
 
 
 @dataclass(slots=True)
@@ -1409,6 +1530,18 @@ class Session:
     """분기 목록 밖이라 버린 신규 진입 후보 수 (T758)."""
     entry_off_blocked: int = 0
     """선언 `entry_off` 로 신규 진입을 끈 다리의 후보 수 — 지우지 않고 센다 (§1-0s)."""
+    try_next_candidate: bool = False
+    """한 걸음에서 앞 후보가 **그 후보만의 문**에 막히면 다음 후보를 시도하나 (T1224 ④).
+
+    ⛔ 세션이 정하지 않는다 — `config/risk.yml` 의 `entry_try_next_candidate` 를
+    `apply_playbook_knobs`(재현 · 판) · `_live_start`(실계좌 · 그림자)가 넣어 준다. 기본 거짓 =
+    지금까지의 동작(첫 후보만 · 뒤 후보는 `shadowed_by_first` 기록).
+
+    켜면 뒤 후보까지 차례로 본다. 다음으로 넘어가는 것은 그 후보만의 문(보류 · 크기 문 · 다리마다
+    펀드 문 · 계획 검사)에 막혔을 때뿐이고, 한 종목에 한 걸음 한 기록(하나 들면 나머지는
+    `shadowed_by_entry`) · 걸음 전체를 막는 문(`gate_block_is_step_wide` · 걸음 밖 스위치)은
+    그대로다. 지정가를 걸면(`_bid`) 그 걸음은 끝난다.
+    """
     has_liquidation: bool = True
     """청산이 있는 시장인가 — 능력표 `leverage_allowed` (T254 ① · `apply_playbook_knobs` 가 세팅).
 
@@ -1481,6 +1614,9 @@ class Session:
     )
     """이 봉에서 이미 남긴 (종목, 다리, 방향, 코드) — 같은 봉의 재호출(마감 · 조기 진입이 같은
     후보로 같은 문을 두 번 묻는 경우 등)을 한 건으로 센다 (T562)."""
+    _gate_step_wide: bool = False
+    """마지막 `_gate` 막힘이 걸음 전체였나(`gate_block_is_step_wide`) — `_enter_one` 이 다음 후보로
+    넘어갈지 고르는 데만 읽는다(T1224 ④ · 판정엔 안 쓴다)."""
     _add_seen: dict[str, datetime] = field(default_factory=lambda: dict[str, datetime]())
     """불타기 판정이 이미 본 마지막 판정 TF 봉(매매별 · T308). 다시 훑지 않으려는 표시일 뿐 —
     판정 결과(`add_at` · `add_broken`)는 기록에 있어 재시작해도 같은 답이 나온다."""
@@ -3409,6 +3545,75 @@ class Session:
             opened=opened,
             closed=(),
         )
+
+    def settle_resident(self) -> tuple[TradeRecord, ...]:
+        """거래소에 **걸어 둔 주문**만 방금 닫힌 가격 축 봉 하나로 본다 — 봉 사이 재현 (T1224 ③).
+
+        Returns:
+            닫힌 기록들(진입 시각 순). 가격 축이 없거나 보유가 없으면 빈 묶음.
+
+        Note:
+            실계좌는 걷는 축 마감에만 `_settle` 을 돌고, 그 사이에는 거래소가 걸어 둔 주문
+            (강제청산 · 닿음 손절 · 목표 지정가)을 집행하며 러너가 30 초마다 따라잡는다(대조).
+            재현 하니스는 그 거래소 몫을 봉 사이 시계마다 이 함수로 한다 — **판정은 안 한다**
+            (몸통 손절 · 신호 · 첫 반응 · 반익 · 트레일 · 시간 청산은 걷는 축 마감 걸음 그대로).
+            실계좌 러너는 부르지 않는다.
+
+            값은 `_settle` 의 같은 칸과 같은 식이다 — 청산가 · 손절 닿음(갭이면 시가) · 목표 닿음.
+            손절을 먼저 본다(같은 봉 안 순서는 모른다 · 낙관 금지). 진입 봉 · 그 앞 봉으로는 안
+            본다(진입 전 값). 반익 지정가(1차 익절)는 안 본다 — `full_ride` 가 아닌 다리는 걷는 축
+            마감 걸음에서만 반익한다(한계).
+        """
+        if self.paused or not self._held or self.price_frame is None:
+            return ()
+        bar = self._tick()
+        if bar is None:
+            return ()
+        closed: list[TradeRecord] = []
+        for share in self.positions:
+            with self._on_leg(share.playbook):
+                held = self._open
+                if held is None or held.opened_at is None or bar.ts <= held.opened_at:
+                    continue
+                long = held.direction is Direction.LONG
+                liquidation = liquidation_price(
+                    held.entry,
+                    held.leverage if self.ledger.refill else self.ledger.leverage,
+                    long=long,
+                    remaining=HALF_LEFT if held.half_at is not None else Decimal(1),
+                )
+                book = self._book_of(held)
+                done: TradeRecord | None = None
+                if liquidation is not None and (
+                    bar.low <= liquidation if long else bar.high >= liquidation
+                ):
+                    done = held.closed(at=bar.ts, price=liquidation, outcome=Outcome.LIQUIDATED)
+                elif (self.stop_at_price or book.stop_mode == "touch") and (
+                    bar.low <= held.planned_stop if long else bar.high >= held.planned_stop
+                ):
+                    outcome = stop_outcome(held)
+                    done = held.closed(
+                        at=bar.ts,
+                        price=self._gap_stop_fill(held, bar),
+                        outcome=outcome,
+                        cost_pct=self._exit_cost(held, outcome),
+                    )
+                elif self.target_touched(held) is not None:
+                    done = held.closed(
+                        at=bar.ts,
+                        price=held.planned_target,
+                        outcome=Outcome.TAKE_PROFIT,
+                        cost_pct=self._exit_cost(held, Outcome.TAKE_PROFIT),
+                    )
+                if done is None:
+                    continue
+                self.ledger.replace(done)
+                self._open = None
+                self._count(f"resident:{done.outcome.value}")
+                closed.append(done)
+        if closed:
+            self.journal()
+        return tuple(closed)
 
     def _sub_enter(self, shot: Snapshot, at: datetime) -> TradeRecord | None:
         """걷는 축보다 **짧은 축 다리**의 닫힌 봉 판정 — 봉 사이에 그 다리만 (T973).
@@ -5667,6 +5872,9 @@ class Session:
         if self.entry_gate is None:
             return exposure
         gate = self.entry_gate
+        # T1224 ④ — 다리마다 문이면 막힘은 늘 그 다리 몫이다(다음 후보는 자기 문으로 다시 묻는다).
+        per_leg = leg is not None and isinstance(gate, (StopAwareGate, LegAwareGate))
+        self._gate_step_wide = False
         if leg is not None and isinstance(gate, StopAwareGate):
             # T1004 — 손절 기준 위험을 보는 펀드 규칙이 있을 수 있다. 계획 손절 폭을 같이 넘긴다
             #    (모르면 None — 그 규칙이 선언된 다리면 문이 보류로 막는다 · #8-1).
@@ -5683,6 +5891,7 @@ class Session:
         if given.blocked is not None:
             self.gate_held += 1
             self._count(f"gate:{given.blocked}")
+            self._gate_step_wide = gate_block_is_step_wide(given.blocked, per_leg=per_leg)
             if leg is not None:
                 # T562 — 어느 다리의 어떤 계획이 어느 문(자리 · 명목 상한 · 브레이크 …)에 막혔나.
                 self._note_blocked(
@@ -6601,9 +6810,12 @@ class Session:
             shot: 이 봉의 스냅샷.
 
         Returns:
-            체결된 기록. 후보가 없으면 None.
+            체결된 기록. 후보가 없거나 다 막혔거나 지정가를 걸었으면 None.
 
         Note:
+            후보는 차례대로 본다. `try_next_candidate` 가 꺼져 있으면 첫 후보만(지금까지),
+            켜져 있으면 앞 후보가 그 후보만의 문에 막혔을 때 다음 후보로 넘어간다(T1224 ④).
+
             🔴 **주문을 거는 순간 원장에 항목이 생긴다** (사용자 요구). 예전에는 체결
             돼야 생겨서, 시스템이 자리를 잡고 지정가를 걸어 둔 구간이 화면에서 *"아무 일도
             없는 것"* 처럼 보였다.
@@ -6661,13 +6873,43 @@ class Session:
         bar = self._tick()
         if bar is None:
             return None
-        chosen = open_to_entry[0]
-        # T1224(T1185 A) — 한 걸음에 후보 하나만 시도한다. 뒤 후보는 앞 후보가 문에 막혀도
-        #    이 걸음에 시도되지 않으므로(후보 차례 = 축 이름 차례 · 같은 축은 묶음 차례) 무엇이
-        #    가려졌는지 남긴다 — 가려진 횟수를 세야 "첫 후보만" 규칙의 값을 잴 수 있다.
-        #    읽기만 한다(진입 여부 · 크기 그대로).
-        for item in open_to_entry[1:]:
-            self._note_proposal_blocked("shadowed_by_first", item)
+        if not self.try_next_candidate:
+            # T1224(T1185 A) — 한 걸음에 후보 하나만 시도한다. 뒤 후보는 앞 후보가 문에 막혀도
+            #    이 걸음에 시도되지 않으므로(후보 차례 = 축 이름 차례 · 같은 축은 묶음 차례) 무엇이
+            #    가려졌는지 남긴다 — 가려진 횟수를 세야 "첫 후보만" 규칙의 값을 잴 수 있다.
+            #    읽기만 한다(진입 여부 · 크기 그대로).
+            for item in open_to_entry[1:]:
+                self._note_proposal_blocked("shadowed_by_first", item)
+            tried = self._enter_one(open_to_entry[0], bar, cost)
+            return tried if isinstance(tried, TradeRecord) else None
+        # T1224 ④ — 앞 후보가 그 후보만의 문에 막히면 다음 후보를 본다(차례는 그대로). 한 종목에
+        #    한 걸음 한 기록 — 하나 들거나 지정가를 걸면 끝, 걸음 전체를 막는 펀드 문이면 끝.
+        for at, chosen in enumerate(open_to_entry):
+            tried = self._enter_one(chosen, bar, cost)
+            if tried is _Tried.NEXT:
+                continue
+            code = "shadowed_by_step_gate" if tried is _Tried.STEP_GATE else "shadowed_by_entry"
+            for item in open_to_entry[at + 1 :]:
+                self._note_proposal_blocked(code, item)
+            return tried if isinstance(tried, TradeRecord) else None
+        return None
+
+    def _enter_one(self, chosen: Proposal, bar: Candle, cost: MarketCosts) -> TradeRecord | _Tried:
+        """후보 **하나**로 시장가 진입을 시도한다 — `_enter` 의 몸통 (T1224 ④ 로 떼어 냄).
+
+        Args:
+            chosen: 시도할 후보(진입 거르기를 지난 것).
+            bar: 진입가 축의 마지막 봉(`_tick`).
+            cost: 비용표.
+
+        Returns:
+            든 기록. 못 들었으면 왜 끝났나(`_Tried`) — `_enter` 가 다음 후보로 넘어갈지 고른다.
+
+        Note:
+            ⛔ 막힌 길은 아무것도 남기지 않는다(깔때기 · 막힌 기록만) — 원장 · 대기 주문 · 보유 몫이
+            생기는 것은 기록을 돌려줄 때와 지정가(`_bid`)뿐이다. 그래서 뒤 후보를 이어 시도해도 앞
+            후보의 흔적이 크기 · 문 답을 바꾸지 않는다.
+        """
         setup = chosen.setup
         # 🔴 **귀속은 후보를 낸 플레이북이다** (T42 ③). 세션 대표(`self.playbook`)로
         #    적으면 세트의 62건이 전부 첫 플레이북으로 찍혀 도구별 손익을 못 가른다.
@@ -6738,7 +6980,7 @@ class Session:
 
         # ⭐ T54 C·D — 캔들 문법 진입 필터. 자리를 지우지 않고 **진입에서만** 거른다.
         if self._candle_blocks(bar, direction, chosen.playbook.playbook_id, leg=owner, setup=setup):
-            return None
+            return _Tried.NEXT
         # 🔴 **펀딩 극단 진입 보류** (0.8.1 · 격자 검증 §strategy_improvements §5).
         #    극단 양수 요율에 새 롱을 열면 보유 비용 최고점 + 쏠림 꼭짓점 근처를 사는
         #    셈이다 (음수 극단의 숏도 거울상). 자리를 지우지 않는다 — 다음 봉에 요율이
@@ -6753,7 +6995,7 @@ class Session:
                 payload={"note": "기준(BTC) SMA 아래 — 이 봉엔 새로 안 산다 (F1)"},
             )
             held("hold:ref_gate")
-            return None
+            return _Tried.NEXT
         band = chosen.playbook.entry_ref_return_band
         if hold == "ref_band" and band is not None:
             # T290 — 기준(BTC) 수익률이 띠 밖(상승·하락 국면)이면 새로 안 들어간다. 보유분은 그대로.
@@ -6771,7 +7013,7 @@ class Session:
                 },
             )
             held("hold:ref_band")
-            return None
+            return _Tried.NEXT
         surge = chosen.playbook.entry_ref_surge_cap
         if hold == "ref_surge" and surge is not None:
             # T304 #8 — 기준(BTC)이 직전 며칠 급등했으면 새로 안 들어간다. 보유분은 그대로.
@@ -6787,7 +7029,7 @@ class Session:
                 },
             )
             held("hold:ref_surge")
-            return None
+            return _Tried.NEXT
         if hold == "ref_sma":
             # T304 #2 — 기준(BTC) 4H SMA 가 내려가는 중일 때만 든다(311차 R2). 보유분은 그대로.
             # 🔴 모르면(None) 보류한다 — 신규 진입은 리스크 증가 행동이다(절대 규칙 #8-1).
@@ -6801,7 +7043,7 @@ class Session:
                 },
             )
             held("hold:ref_sma")
-            return None
+            return _Tried.NEXT
         vpct = chosen.playbook.entry_ref_vol_pct
         if hold == "ref_volpct" and vpct is not None:
             # T329 — 급락 되돌림 롱은 BTC 변동성이 높은 국면(백분위 ≥ 0.816)에서만 든다
@@ -6818,7 +7060,7 @@ class Session:
                 },
             )
             held("hold:ref_volpct")
-            return None
+            return _Tried.NEXT
         if hold in ("ref_volrank", "rel_lag", "washed", "event_window", "rank_breadth"):
             # 기준 변동성 순위 · 기준 대비 뒤처짐 · 씻긴 시장 · 발표 앞뒤 문 · 순위 폭 문 — 그 봉엔
             # 새로 안 든다. 보유분은 그대로.
@@ -6856,7 +7098,7 @@ class Session:
                 },
             )
             held(f"hold:{hold}")
-            return None
+            return _Tried.NEXT
         if hold == "warm_hold":
             # T811 — 판이 열리기 전부터 켜져 있던 조건: 연구라면 이미 들고 있어 이 봉엔 안 산다.
             self.warm_held += 1
@@ -6873,7 +7115,7 @@ class Session:
                 },
             )
             held("hold:warm_hold")
-            return None
+            return _Tried.NEXT
         if hold == "funding":
             self.funding_held += 1
             _logger.info(
@@ -6886,7 +7128,7 @@ class Session:
                 },
             )
             held("hold:funding")
-            return None
+            return _Tried.NEXT
         # 🔴 **지정가를 걸고 기다리지 않는다 — 방아쇠가 당겨지면 그 자리에서 산다.**
         #
         #    > *"박스권에서 위쪽으로 돌파된 시점 그때 그냥 최대한 빨리 매수한다고
@@ -6910,7 +7152,7 @@ class Session:
         # ⚠️ 돌파는 여전히 시장가다 — 그쪽은 *"돌파된 그 순간 최대한 빨리"* 가 규칙이고
         #    자리(zone)가 아니라 순간(moment)이다. 여기 오는 것은 반등 셋업뿐이다.
         if self.limit_entry and self.filler is not None and len(setup.entry_plan) > 0:
-            return self._bid(
+            self._bid(
                 setup,
                 bar,
                 direction,
@@ -6924,11 +7166,12 @@ class Session:
                 ),
                 risk_pct=chosen.playbook.risk_pct,
             )
+            return _Tried.BID
         # ⭐ T49 — 배율은 r 과 손절 거리에서 나온다. 청산보다 바깥 손절이면 이 자리는 안 간다.
         exposure = self._exposure(bar.close, setup.stop_loss, risk_pct=chosen.playbook.risk_pct)
         if exposure is None:
             held("stop_past_liq")
-            return None
+            return _Tried.NEXT
         # 🔴 **비대칭 레버리지** (T59) — 숏만 노출을 배수로 줄인다 (롱3/숏1). 롱은 그대로.
         if direction is Direction.SHORT and chosen.playbook.short_size_mult is not None:
             exposure *= chosen.playbook.short_size_mult
@@ -6955,59 +7198,60 @@ class Session:
         if tilt <= 0:
             self._count("gate:sma_tilt")
             held("gate:sma_tilt", exposure)
-            return None
+            return _Tried.NEXT
         # ⭐ T406 — CL0(급락 되돌림 4H ATR% < 3.1252 건너뜀) · DB(일봉 채널 4H 몸통 < 0.3092 x0.5).
         #    연구 판 `ftilt=`(판 971 ~ 986)가 옆 다리 크기 함수에 곱한 자리와 같다(다리 노출 앞).
         bar_tilt = self._bar_tilt_mult(chosen.playbook, sig)
         if bar_tilt <= 0:
             self._count("gate:bar_tilt")
             held("gate:bar_tilt", exposure)
-            return None
+            return _Tried.NEXT
         # ⭐ T1162 ⑪ — 숏 앵커드 VWAP 아래 띠 깬 정도(연구 `tsmul=t1147/rl.json:deep:1.5` · 0 없음).
         bar_tilt *= self._room_tilt_mult(chosen.playbook, sig, setup)
         # ⭐ T1004 — 신호 봉 건너뜀(선언이 있을 때만 · 없으면 아무 일도 없다).
         if self._weak_bar(chosen.playbook, sig):
             self._count("gate:weak_bar")
             held("gate:weak_bar", exposure)
-            return None
+            return _Tried.NEXT
         # ⭐ T436 · T557 · 혼합 4.3 — BTC 일봉 전고점 국면 배수(급락 되돌림 S1 · MACD 숏 S4 ·
         #    모름 1).
         regime_tilt = self._ref_regime_tilt_mult(chosen.playbook)
         if regime_tilt <= 0:
             self._count("gate:ref_regime_tilt")
             held("gate:ref_regime_tilt", exposure)
-            return None
+            return _Tried.NEXT
         # ⭐ T783 · P0 — BTC 일봉 SMA 거리 띠(MACD 숏 · 모름 1).
         dist_tilt = self._ref_dist_tilt_mult(chosen.playbook)
         if dist_tilt <= 0:
             self._count("gate:ref_dist_tilt")
             held("gate:ref_dist_tilt", exposure)
-            return None
+            return _Tried.NEXT
         regime_tilt *= dist_tilt
         # ⭐ T612 SV1 — BTC 일봉 변동성이 문턱 이상인 날은 신규 진입 0
         #    (삼각 숏 · MACD 숏 · 모름 통과).
         if self._ref_vol_off(chosen.playbook):
             self._count("gate:ref_vol_off")
             held("gate:ref_vol_off", exposure)
-            return None
+            return _Tried.NEXT
         exposure *= tilt * bar_tilt * regime_tilt * self._window_mult(chosen.playbook, sig)
         if not self._fresh_close(chosen.playbook):
             self._count("gate:fresh_close")
             held("gate:fresh_close", exposure)
-            return None
+            return _Tried.NEXT
         # ⭐ T291 — 다리 배율이 선언돼 있으면 그 다리의 노출로 바꾼다(없으면 그대로).
         exposure = self._leg_scaled(exposure, owner)
         # ⭐ T304 — 변동성 목표 크기. 다리 노출 뒤 · 펀드 문 앞(연구 `size_fn` 과 같은 순서).
         scaled = self._vol_scaled(exposure, chosen.playbook, bar.ts)
         if scaled is None:
             held("vol_unknown", exposure)
-            return None
+            return _Tried.NEXT
         exposure = scaled
         # 🔴 **펀드의 진입 문** (T279 P3 · T286) — 자리 · 같은 날 연속 손절 정지 · 총 명목 상한 ·
         #    낙폭 브레이크. 자리를 지우지 않고 진입에서만 거르거나 **크기를 줄인다**.
         gated = self._gate(bar.ts, exposure, owner, side=direction, entry=bar.close, setup=setup)
         if gated is None:
-            return None
+            # T1224 ④ — 한 문을 같이 쓰는 펀드의 자리 · 정지 · 브레이크는 뒤 후보에게도 같은 답이다.
+            return _Tried.STEP_GATE if self._gate_step_wide else _Tried.NEXT
         exposure = gated
         record = TradeRecord(
             trade_id=new_trade_id(),
@@ -7045,18 +7289,22 @@ class Session:
         fault = plan_fault(record)
         if fault:
             self.stale_plans += 1
-            return None
+            # T1224 ④ — 계획 검사도 "무엇이 막혔나" 를 남긴다(기록만 · 깔때기 칸은 그대로).
+            held("plan_fault", exposure)
+            return _Tried.NEXT
         record = self._tighten(record, bar)
         # 🔴 손절 하한 (T147~T150) — β 로 조인 **뒤**의 거리로 잰다.
         #    실제로 맞을 손절이 그것이기 때문이다.
         if self.stop_too_tight(record):
             self._count("stop_too_tight")
-            return
+            held("stop_too_tight", exposure)
+            return _Tried.NEXT
         # 🔴 T741 — 둘째 몫이면 합친 청산가가 **모든** 몫 손절 바깥 + 버퍼인지 본다 (spec §4.2 ②).
         #    어기면 버퍼를 지키는 크기로 줄이고, 0 이면 이 봉엔 안 든다. 첫 몫은 그대로다.
         fitted = self._fit_merged_share(record)
         if fitted is None:
-            return None
+            held("merged_liq", exposure)
+            return _Tried.NEXT
         record = pin_initial_stop(fitted)  # T820 — 조인 · 몫 맞춤 뒤 처음 손절(표시 전용)
         self.ledger.add(record)
         self._hold(record)  # T320 — 다른 다리 몫이 있으면 더한다(`_may_share` 를 지난 후보)
