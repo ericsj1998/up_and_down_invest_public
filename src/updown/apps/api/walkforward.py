@@ -147,6 +147,7 @@ from updown.orchestration.walkforward.live_runner import (
     EARLY_META_KEY,
     SEED_BARS,
     SHARE_FRESH_S,
+    UNCOVERED_STOP_GRACE_S,
     LiveRunner,
     MarginAware,
     attach,
@@ -3449,6 +3450,103 @@ def _settle_naked(found: list[Finding]) -> list[Finding]:
     ]
 
 
+_UNCOVERED_SINCE: dict[str, float] = {}
+"""`거래소:종목` → 덮이지 않은 계약(축 D)을 **처음 본** monotonic 시각 (T1225 결정 1)."""
+
+
+def _uncovered_due(found: list[Finding], *, now: float) -> list[Finding]:
+    """덮이지 않은 계약이 `UNCOVERED_STOP_GRACE_S` 넘게 이어진 칸들 — 판에게 덮기를 맡길 차례.
+
+    Args:
+        found: 이번 대조의 발견(연속 관측으로 거르기 **전** 것).
+        now: 지금(monotonic 초).
+
+    Returns:
+        유예를 넘긴 축 D 발견들.
+
+    Note:
+        횟수가 아니라 시간으로 센다 — 사람이 콘솔에서 대조를 더 돌려도 유예가 당겨지지 않는다
+        (`FLIGHT_GRACE_S` 와 같은 까닭). 한 번이라도 덮였으면(축 D 가 안 보이면) 처음부터 다시 센다.
+    """
+    naked = {item.key: item for item in found if item.code == NAKED}
+    for key in [key for key in _UNCOVERED_SINCE if key not in naked]:
+        del _UNCOVERED_SINCE[key]
+    for key in naked:
+        _UNCOVERED_SINCE.setdefault(key, now)
+    return [
+        item for key, item in naked.items() if now - _UNCOVERED_SINCE[key] >= UNCOVERED_STOP_GRACE_S
+    ]
+
+
+async def _cover_uncovered(due: list[Finding]) -> None:
+    """유예를 넘긴 축 D 칸마다 **그 종목 판**에게 원장 계획 손절로 덮게 한다 (T1225 결정 1).
+
+    Args:
+        due: `_uncovered_due` 가 고른 발견.
+
+    Note:
+        값 · 크기 · 근거는 판(`LiveRunner.cover_uncovered`)이 원장에서 정한다 — 여기는 누구에게
+        맡길지만 고른다. 그 종목을 맡은 판이 정확히 하나일 때만 맡긴다(없으면 사람 주문 · 지난 판의
+        잔재 · 엔진 다리이고, 여럿이면 어느 원장의 계약인지 가르지 않는다) — 그때는 까닭만 남기고
+        지금처럼 진입을 막는다.
+
+        ⛔ 그림자 모드(`SHADOW_MODE`)는 아무 판에도 맡기지 않는다(판도 관찰 전용이라 한 번 더
+        막는다).
+        ⛔ 판 하나가 던져도 다른 칸은 계속 본다 — 대조 결과(진입 막음)는 이미 정해졌다.
+    """
+    if not due:
+        return
+    if shadow_flag():
+        for item in due:
+            _logger.info(
+                "live_uncovered_stop_skipped",
+                payload={
+                    "market": item.market,
+                    "symbol": item.symbol,
+                    "reason": "그림자 모드 — 주문을 내지 않는다",
+                },
+            )
+        return
+    for item in due:
+        boards = [
+            runner
+            for runner in LIVE_RUNNERS.values()
+            if runner.instrument.market.value == item.market
+            and runner.instrument.symbol == item.symbol
+        ]
+        if len(boards) != 1:
+            engine = not boards and item.symbol in leg_engines.running_on(item.market)
+            reason = (
+                "엔진 다리 종목 — 손절은 다리 엔진이 맡는다"
+                if engine
+                else "그 종목을 맡은 판이 없다 — 사람 주문 · 지난 판의 잔재일 수 있다"
+                if not boards
+                else f"그 종목을 맡은 판이 {len(boards)} 개다 — 어느 원장의 계약인지 가르지 않는다"
+            )
+            _logger.error(
+                "live_uncovered_stop_no_basis",
+                payload={
+                    "market": item.market,
+                    "symbol": item.symbol,
+                    "reason": reason,
+                    "note": "손절을 걸지 않았다 — 그 종목 진입은 막혀 있고 사람이 본다",
+                },
+            )
+            continue
+        try:
+            await boards[0].cover_uncovered()
+        except Exception as exc:
+            _logger.error(
+                "live_uncovered_stop_failed",
+                payload={
+                    "market": item.market,
+                    "symbol": item.symbol,
+                    "error": str(exc)[:200],
+                    "note": "판이 덮기를 하다 던졌다 — 다음 대조가 다시 부른다",
+                },
+            )
+
+
 _SHADOW_TRACES_NOTED: set[tuple[str, str]] = set()
 """그림자 흔적으로 거른 (칸 · 코드) — 같은 것을 대조마다 다시 적지 않는다(T1180)."""
 
@@ -3608,7 +3706,10 @@ async def reconcile_once() -> list[Finding]:
                     ),
                 )
             )
-    found = _settle_naked(compare(shots))
+    raw = compare(shots)
+    # T1225 결정 1 — 연속 관측으로 거르기 전 것으로 유예를 잰다(처음 본 때부터의 시간).
+    due = _uncovered_due(raw, now=time.monotonic())
+    found = _settle_naked(raw)
     if shadow_flag():
         found = _drop_shadow_traces(found)  # T1180 — 그림자 판에서만(실계좌는 이 줄을 안 지난다)
     _note_flights(found)
@@ -3638,6 +3739,8 @@ async def reconcile_once() -> list[Finding]:
             continue
         key = f"{runner.instrument.market.value}:{runner.instrument.symbol}"
         live.session.reconciled = key not in RECON.blocked
+    # T1225 결정 1 — 진입 막음을 먼저 꽂고(위) 그다음 덮는다. 덮여도 막음은 다음 대조가 푼다.
+    await _cover_uncovered(due)
     return found
 
 

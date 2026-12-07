@@ -231,6 +231,15 @@ def test_events_after_boot_fail(tmp_path: Path) -> None:
     assert "reconcile_ghost_ledger x1" in bad and "판정 멈춤 1 번: BBB_USDT" in bad
 
 
+def test_a_blown_cover_closed_at_market_is_a_warning(tmp_path: Path) -> None:
+    """T1225 — 지난 손절선이라 덮이지 않은 계약을 시장가로 다 닫았다: ⚠️ · 못 닫았을 때만 ⛔."""
+    log = [*HEALTHY_LOG, line("live_uncovered_stop_blown", "warning", 30, symbol="AAA_USDT")]
+    code, out = run(tmp_path, log=log)
+    assert code == 0, out
+    assert any("시장가로 닫음 1 번" in row for row in marks(out, "⚠️")), out
+    assert marks(out, "⛔") == [], out
+
+
 def test_an_in_flight_reconcile_finding_is_a_warning(tmp_path: Path) -> None:
     log = [*HEALTHY_LOG, line("reconcile_finding", "error", 63, code="reconcile_in_flight")]
     _code, out = run(tmp_path, log=log)

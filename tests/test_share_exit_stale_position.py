@@ -105,13 +105,29 @@ def test_position_that_catches_up_during_rereads_is_closed_at_once() -> None:
 
 
 def test_still_short_on_the_retry_falls_back_to_what_is_left() -> None:
-    """다음 걸음에도 적으면 진짜로 나간 것이다(몫 손절 발동) — 예전 길: 남은 만큼만."""
+    """다음 걸음에도 적고 A 가 줄었다는 이름 있는 체결이 있다 — 예전 길: 남은 만큼만.
+
+    T1225 결정 2(2026-12-07) 뒤로는 적게 보이는 것만으로는 "나갔다" 로 안 본다 — A 목표
+    지정가 1 계약 체결이 그 증거다(없으면 아래 시험처럼 미룬다).
+    """
     run, exch, a, b = fresh_pair(on_exchange=5)
     asyncio.run(run._guard_stop())  # pyright: ignore[reportPrivateUsage]
     time_exit(run, a, b)
     exch.size = 7  # 새 몫 3 은 들어왔고 옛 몫은 4 만 남았다
+    exch.history.insert(0, tp_fill(a, size=1))
     asyncio.run(run._retry_share_exits())  # pyright: ignore[reportPrivateUsage]
     assert exch.closes == [Decimal(4)] and exch.size == 3
+
+
+def test_still_short_on_the_retry_without_a_named_fill_defers_again() -> None:
+    """T1225 결정 2 — 이름 있는 증거 없이 적으면 덜 닫지 않고 A 손절을 둔 채 또 미룬다."""
+    run, exch, a, b = fresh_pair(on_exchange=5)
+    asyncio.run(run._guard_stop())  # pyright: ignore[reportPrivateUsage]
+    time_exit(run, a, b)
+    exch.size = 7
+    asyncio.run(run._retry_share_exits())  # pyright: ignore[reportPrivateUsage]
+    assert exch.closes == [], "증거 없이 4 만 닫으면 원장 갈림이 풀릴 때 계약이 손절 없이 남는다"
+    assert key(a) in exch.stops and key(b) in exch.stops
 
 
 def test_full_position_with_a_fresh_share_closes_normally() -> None:
@@ -366,10 +382,15 @@ def test_still_short_inside_the_fresh_window_defers_again() -> None:
 
 
 def test_after_the_fresh_window_the_exchange_is_trusted() -> None:
-    """방금이 지났는데도 적으면 진짜로 나간 것이다 — 남은 만큼만 닫는다(끝없이 미루지 않는다)."""
+    """방금이 지났는데도 적고 A 가 줄었다는 이름 있는 체결이 있다 — 남은 만큼만 닫는다.
+
+    T1225 결정 2 뒤로 증거가 없으면 `SHARE_SHORT_DEFER_S` 까지 미루고 그 뒤 예전 길이다(끝없이
+    미루지 않는다 · `tests/test_t1225_uncovered_auto_stop.py`).
+    """
     run, exch, a, b = sent_pair(on_exchange=5)
     time_exit(run, a, b)
     exch.size = 7
+    exch.history.insert(0, tp_fill(a, size=1))
     run._entry_sent_mono = time.monotonic() - 2 * live_runner.SHARE_FRESH_S  # pyright: ignore[reportPrivateUsage]
     run._exit_due_map()[a.trade_id] = 0.0  # pyright: ignore[reportPrivateUsage]
     asyncio.run(run._retry_stale_share_exits())  # pyright: ignore[reportPrivateUsage]

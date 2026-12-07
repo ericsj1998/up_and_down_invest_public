@@ -513,6 +513,60 @@ def _error_counts(
     return errs, warns
 
 
+UNCOVERED_EVENTS = (
+    "live_uncovered_stop_placed",
+    "live_uncovered_stop_failed",
+    "live_uncovered_stop_no_basis",
+    "live_share_exit_short_expired",
+    "live_uncovered_stop_blown",
+)
+"""T1225 결정 1 · 2 의 사건 — 덮음 · 덮기 실패 · 근거 없어 못 덮음 · 몫 청산 미룸 만료 · 지난
+손절선이라 시장가로 닫음(최후 수단과 같은 정책 · 사용자 12-07 확정 — 못 닫으면 `_failed` 가
+함께 남는다)."""
+
+
+def uncovered_stop_row(events: Sequence[Mapping[str, Any]], since: datetime) -> Row:
+    """1절 한 줄 — 덮이지 않은 계약에 원장 계획 손절을 건 일 · 못 건 일(T1225 결정 1 · 2).
+
+    Args:
+        events: 사건들.
+        since: 이 시각부터 센다.
+
+    Returns:
+        줄 하나. 실패 · 근거 없음이 있으면 ⛔(무방비 계약이 남았다), 덮음 · 미룸 만료 · 시장가로
+        닫음만 있으면 ⚠️(무방비가 유예 넘게 이어졌던 것 — 원장 · 거래소 갈림을 사람이 본다),
+        없으면 ✅.
+    """
+    got: Counter[str] = Counter()
+    symbols: set[str] = set()
+    for ev in events:
+        at = when(ev.get("ts"))
+        kind = str(ev.get("event_type", ""))
+        if at is None or at < since or kind not in UNCOVERED_EVENTS:
+            continue
+        got[kind] += 1
+        raw: object = ev.get("payload")
+        if isinstance(raw, Mapping):
+            symbol = cast("Mapping[str, Any]", raw).get("symbol")
+            if symbol:
+                symbols.add(str(symbol))
+    placed, failed, none, late, blown = (got[kind] for kind in UNCOVERED_EVENTS)
+    value = (
+        f"덮음 {placed} · 실패 {failed} · 근거 없음 {none} · 몫 청산 미룸 만료 {late}"
+        f" · 지난 손절선 시장가 {blown}"
+    )
+    if symbols:
+        value += f" · 종목 {', '.join(sorted(symbols)[:6])}"
+    return Row(
+        "now",
+        "덮이지 않은 계약 손절(24시간)",
+        "bad" if failed or none else ("warn" if placed or late or blown else "ok"),
+        value,
+        "덮이지 않은 계약이 4 분 넘게 이어지면 원장 계획 손절로 덮는다(T1225) — 실패 · 근거 없음은 "
+        "무방비가 남은 것 · 덮음 · 몫 청산 미룸 만료는 원장 · 거래소 갈림을 사람이 본다",
+    )
+
+
 BOOK_FLIPS = ("live_book_dry", "live_book_wet")
 """호가가 말랐다 · 돌아왔다(얇은 알트가 하루 수십 번 깜박인다) — 오류 · 경고 칸에서 빼고 따로."""
 
@@ -742,6 +796,7 @@ def now_rows(
             "포지션마다 원장 매매 · 다 닫는 손절 · 계획 손절과 같은 값",
         )
     )
+    rows.append(uncovered_stop_row(snap.events, now - timedelta(days=1)))
     opens = _rows_of(snap.exchange.get("open_orders"))
     open_value = f"{len(opens)}" + (
         " · " + " · ".join(str(o.get("contract")) for o in opens[:6]) if opens else ""

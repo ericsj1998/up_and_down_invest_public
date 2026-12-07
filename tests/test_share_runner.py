@@ -324,7 +324,9 @@ class TestSessionExitClosesOnlyTheShare:
         """거래소가 B 몫만 들고 있다 = A 몫 손절이 먼저 나갔다 — 또 닫으면 B 를 닫는다."""
         run, exch, a, b = two_shares()
         asyncio.run(run._guard_stop())  # pyright: ignore[reportPrivateUsage]
-        exch.size = 3
+        # T1225 결정 2 — "적게 보인다" 만으로는 내 몫이 나갔다고 안 본다(이름 있는 증거가 있어야).
+        # 여기서는 A 몫 손절의 발동(`ao-` 체결 · 주인 A)이 그 증거다.
+        exch.fire(key(a), 2, "95")
         exit_a(run, a, b)
         assert exch.closes == []
         assert key(a) not in exch.stops and key(b) in exch.stops

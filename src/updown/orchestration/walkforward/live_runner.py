@@ -101,6 +101,7 @@ from updown.orchestration import leg_engines
 from updown.orchestration.leftovers import held_size, sweep
 from updown.orchestration.liquidity import probe_book
 from updown.orchestration.playbook_run import TF_LADDER
+from updown.orchestration.reconcile import UNKNOWN, covered
 from updown.orchestration.walkforward import pending as pending_mod
 from updown.orchestration.walkforward import rank_turn
 from updown.orchestration.walkforward.funding import attribute_funding
@@ -979,6 +980,68 @@ def names_exit_of(text: str, trade_id: str) -> bool:
     return kind is not None and kind in EXIT_KINDS
 
 
+def _history_reaches(rows: Sequence[Mapping[str, str]], item: TradeRecord) -> bool:
+    """끝난 주문 목록이 이 매매의 **진입까지** 닿는가 — 그 뒤 체결을 다 볼 수 있나 (T1225).
+
+    Args:
+        rows: 끝난 주문 목록(최근 것이 앞 · 거래소가 종목마다 자른다).
+        item: 매매 기록.
+
+    Returns:
+        그 매매 이름의 진입 주문 줄이 있거나, 그 매매가 들기 전에 끝난 줄이 있으면 True.
+
+    Note:
+        목록은 최근 것부터 이어진 한 토막이라, 진입보다 오래된 줄이 보이면 그 뒤 체결은 빠짐없이
+        들어 있다. 못 닿으면 이름 있는 청산 체결을 덜 세어 "다 못 닫았다" 로 잘못 읽을 수 있다 —
+        그때는 근거로 쓰지 않는다.
+    """
+    begun = item.opened_at or item.placed_at
+    start = begun.timestamp()
+    for row in rows:
+        if _kind_after_trade(str(row.get("text", "")), item.trade_id) in ("en", "entry"):
+            return True
+        try:
+            done = float(str(row.get("finish_time") or 0))
+        except ValueError:
+            continue
+        if 0 < done <= start:
+            return True
+    return False
+
+
+def _closed_by_name(
+    rows: Sequence[Mapping[str, str]], item: TradeRecord, owners: Mapping[str, str]
+) -> int:
+    """이 매매를 **이름 있는 체결**이 닫은 계약 합 — 우리 청산 · 목표 · 그 매매 손절의 발동 (T1225).
+
+    Args:
+        rows: 끝난 주문 목록.
+        item: 매매 기록.
+        owners: 발동한 조건부 id → 주인 매매 id(`_fired_stop_owners`).
+
+    Returns:
+        닫는 쪽(`closes_side`) 체결 계약의 합. 수량을 못 읽는 줄은 안 센다.
+    """
+    total = 0
+    for row in rows:
+        if not row.get("fill_price") or not closes_side(row, item.direction):
+            continue
+        text = str(row.get("text", ""))
+        mine = names_exit_of(text, item.trade_id) or (
+            text.startswith("ao-") and owners.get(text[3:]) == item.trade_id
+        )
+        if not mine:
+            continue
+        try:
+            got = abs(int(Decimal(str(row.get("size") or 0)))) - abs(
+                int(Decimal(str(row.get("left") or 0)))
+            )
+        except (ArithmeticError, ValueError):
+            continue
+        total += max(0, got)
+    return total
+
+
 REF_SPAN = timedelta(hours=4)
 """기준(BTC) 봉의 간격 — 국면값은 4H 마감 봉으로 낸다."""
 
@@ -1756,6 +1819,47 @@ STALE_READ_WINDOW_S = float(os.environ.get("LIVE_STALE_READ_WINDOW_S", "120"))
 100 배 넘게. 이어받기는 `ADOPT_RETRY_S`(60 초)마다 다시 묻고 감사 확진은 `MISMATCH_CONFIRM_S`
 (30 초) 뒤라, 120 초면 늦은 조회를 두 번 다시 봐준 뒤 진짜 고아를 이어받는다. 계좌 대조의
 반영 중 유예(`FLIGHT_GRACE_S` 60 초)의 두 배. 환경변수 `LIVE_STALE_READ_WINDOW_S` 로 바꾼다.
+"""
+UNCOVERED_STOP_GRACE_S = float(os.environ.get("LIVE_UNCOVERED_STOP_GRACE_S", "240"))
+"""계좌 대조가 **덮이지 않은 계약**(축 D)을 처음 본 뒤 이 초가 지나도 그대로면 그 종목 판이
+원장의 계획 손절로 그 계약을 덮는다(`LiveRunner.cover_uncovered` · T1225 결정 1 ·
+2026-12-07 사용자 "권장대로"). 덮기 손절이 덮던 계약이 다른 길로 사라졌을 때 그 손절을 거두기
+전에도 같은 시간을 본다.
+
+값의 근거(문서 · 추론 · 실측 아님): T1225 §5 결정 1 권장 (b) 의 "유예 = 축 D 연속 2 회(4 분)" —
+대조 주기(120 초) 두 번. 그 안에 진입 직후 손절이 걸리기 전 몇 초 · 몫 손절 발동 뒤 원장 반영
+(실측 13 ~ 53 초 · T1199) · 몫 청산 미룸(`SHARE_SHORT_DEFER_S` 120 초)이 끝나고, 손절 지킴이
+(`_guard_stop` · 점검 60 초)가 네 번 돈다 — 그래도 안 덮이면 지킴이가 못 고치는 꼴이다.
+횟수가 아니라 시간으로 센다(사람이 콘솔에서 대조를 더 돌려도 당겨지지 않게). 환경변수
+`LIVE_UNCOVERED_STOP_GRACE_S`.
+"""
+UNCOVERED_STOP_LEG = 9
+"""덮기 손절 · 그 최후 시장가의 멱등키 다리 번호 — 몫 손절(0)과 키가 달라, 몫 손절 지킴이 ·
+몫 거두기(`same_share` 꼬리 비교)가 덮기 손절을 제 것으로 읽지도 거두지도 않는다."""
+COVER_STOP_ROLE = "손절(남은 계약)"
+"""덮기 손절의 주문 기록 역할 — 근거 매매의 원래 손절 행(`손절`)을 덮어쓰지 않게 따로 둔다. 발동한
+덮기(`ao-{id}`)의 주인은 저장소가 역할과 무관하게 이 id 로 찾는다(`RunStore.stop_owners`)."""
+COVER_CLOSE_ROLE = "청산(남은 계약)"
+"""덮을 손절선이 이미 지나 시장가로 닫은 주문의 기록 역할."""
+UNCOVERED_BLOWN_CLOSE = True
+"""덮을 손절선을 가격이 **이미 지났을 때** 덮이지 않은 계약을 시장가로 닫나 (`_cover_blown`).
+
+🔴 사용자 12-07 확정 — 기존 최후 수단과 같은 정책(몫 손절 지킴이의 `StopBlownError →
+_panic_close_share` 를 원장에서 닫힌 남은 계약까지 넓힌 것 · 안전장치도 같은 수준 `_blown_amount`).
+거짓이면 닫지 않고 `live_uncovered_stop_no_basis`(까닭 = 손절선이 이미 지났다)를 남긴다 — 그 갈래는
+시험이 지킨다. 환경변수가 아니다(돈에 닿는 정책은 코드 · 커밋으로만 바꾼다)."""
+SHARE_SHORT_DEFER_S = float(os.environ.get("LIVE_SHARE_SHORT_DEFER_S", "120"))
+"""몫 청산 앞 — 거래소가 원장 몫 합보다 적게 보이는데(방금 진입 아님) 내 몫이 줄었다는 이름 있는
+증거가 없으면 닫지 않고 미루는 **상한**(초 · T1225 결정 2 · 2026-12-07 사용자 "권장대로").
+
+미루는 동안 내 몫 손절은 그대로 걸려 있고 `SHARE_STALE_RETRY_S`(10 초)마다 다시 닫아 본다
+(띄엄띄엄 다시 읽기). 상한을 넘기면 예전 길(거래소 - 다른 몫 만큼만 닫기)로 가고
+`live_share_exit_short_expired` 를 남긴다 — 그때 남는 계약은 계좌 대조의 덮기
+(`UNCOVERED_STOP_GRACE_S`)가 원장 계획으로 덮는다.
+
+값의 근거(추론 · 실측 하나): 적게 보이는 까닭으로 본 것은 "다른 몫 손절이 방금 발동했는데 원장이
+그 몫을 아직 든다" 뿐이고, 그 반영이 거래소 체결 13 ~ 53 초 뒤였다(실계좌 11-28 ~ 12-05 · T1199
+다섯 건). 그 두 배 남짓 · `STALE_READ_WINDOW_S` 와 같게 둔다. 환경변수 `LIVE_SHARE_SHORT_DEFER_S`.
 """
 
 
@@ -4306,6 +4410,14 @@ class LiveRunner:
             self._log.warning("live_reconcile_unreadable", payload={"error": str(exc)[:140]})
             return False
         owed = sum(self._share_contracts(item) for item in shares)
+        # 🔴 T1225 결정 2 — 청산을 미룬 몫(원장은 닫음 · 그 몫 손절은 걸려 있음)의 계약도
+        #    거래소에 있다. 안 세면 "다른 몫 손절이 방금 발동해 내 청산을 미뤘다" 꼴에서 줄어든
+        #    양이 사라진 손절의 몫과 안 맞아(D2) 그 몫을 원장에서 끝내 못 닫고, 미룬 청산도
+        #    풀리지 않는다.
+        parked = await self._parked_contracts()
+        if parked is None:
+            return False  # 조건부 목록을 못 읽었다 — 다음 점검이 다시 본다
+        owed += parked
         if size:
             self._zero_seen_at = None
         # 🔴 T826 A1 — 계약 수를 모르는(0) 몫이 섞이면 `size` 대 `owed` 산수가 뜻을 잃는다. 다른
@@ -4489,13 +4601,34 @@ class LiveRunner:
 
     async def _fired_stop_owners(self, filled: Sequence[Mapping[str, str]]) -> dict[str, str]:
         """발동한 조건부(`ao-{id}`) id → 그 손절의 주인 몫 id — 기억과 저장소(`stop_owners`)에서."""
+        return (await self._fired_stop_owners_read(filled))[0]
+
+    async def _fired_stop_owners_read(
+        self, filled: Sequence[Mapping[str, str]]
+    ) -> tuple[dict[str, str], bool]:
+        """`_fired_stop_owners` + 저장소를 **읽었나** (T1225 독립 검토 발견 4).
+
+        Args:
+            filled: 발동한 조건부 체결 줄들.
+
+        Returns:
+            (주인 표 · 저장소를 읽었거나 저장소가 없으면 참). 저장소가 던지면 기억만으로 만든 표와
+            거짓 — 덮기 근거처럼 "덜 세면 위험한" 쪽은 이것을 보고 근거를 버린다.
+        """
         fired = [str(row.get("text", ""))[3:] for row in filled]
         fired = [item for item in fired if item]
         owners = {stop_id: trade for trade, stop_id in self._share_stop_ids.items() if stop_id}
+        # T1225 — 이 판이 건 덮기 손절도 근거 매매의 것이다(저장소가 없을 때의 받침 · 있으면
+        # 같은 답).
+        covers = self._cover_map().items()
+        owners.update({stop_id: trade for trade, (stop_id, _n) in covers if stop_id})
+        read = True
         if self._store is not None:
-            with contextlib.suppress(Exception):
+            try:
                 owners.update(await self._store.stop_owners(fired))
-        return owners
+            except Exception:
+                read = False
+        return owners, read
 
     async def _shares_closed_by_name(self, known: Sequence[TradeRecord]) -> dict[str, Decimal]:
         """계약 수 모르는 몫이 섞였을 때 **이름 있는 체결**이 있는 몫만 나간 것으로 본다 (T826 A1).
@@ -6373,6 +6506,12 @@ class LiveRunner:
                 if self._withdraw_retry_map() and not self._stepping.locked():
                     async with self._stepping:
                         await self._retry_withdrawals()
+            with self._tolerate("uncovered_tidy"):
+                # T1225 결정 1 — 이 판이 덮기 손절을 걸었을 때만 그것이 덮던 계약이 아직 있는지 본다
+                # (없어진 채 유예를 넘기면 거둔다 — 열린 몫 계약을 옛 값에서 닫지 않게).
+                if self._cover_map() and not self._stepping.locked():
+                    async with self._stepping:
+                        await self._tidy_covers()
             with self._tolerate("adopt"):
                 # 🔴 **고아도 다음 걸음까지 기다리지 않는다** (T599 · 2026-10-24). 감사는 1 분 안에
                 #    "원장 없음 / 거래소 보유중" 을 봤는데 이어받기(`_retry_adopt`)가 걸음 안에만
@@ -8654,7 +8793,7 @@ class LiveRunner:
                         }
                     )
                 if self._shared and on_book and on_exchange:
-                    found += self._share_size_findings(abs(held_size(position)))
+                    found += await self._share_audit(abs(held_size(position)))
 
         # ⑨ 🔴 **거래소가 말하는 청산가 vs 우리 손절** (2026-08-30 · β 배선의 짝).
         #
@@ -8764,11 +8903,31 @@ class LiveRunner:
                     return seen
         return await orders.position_snapshot(self.instrument)
 
-    def _share_size_findings(self, size: int) -> list[dict[str, str]]:
+    async def _share_audit(self, size: int) -> list[dict[str, str]]:
+        """몫 합 감사(`_share_size_findings`)에 **청산을 미룬 몫**을 넣어 부른다 (T1225 발견 6).
+
+        Args:
+            size: 거래소 보유 계약 수(절댓값).
+
+        Returns:
+            발견들.
+
+        Note:
+            미룬 몫은 원장은 닫혔지만 계약이 거래소에 남아 제 손절이 지킨다(결정 2). 감사가 그
+            계약을 빼고 세면 미룰 때마다 `share_size_mismatch` 로 `_share_mismatch` 를 채워 새
+            진입을 막고, 그 갈림이 덮기 쪽 "원장을 못 믿는다"(발견 1)까지 켠다. 조건부 목록을 못
+            읽어 미룬 몫의 계약을 모르면 이번 바퀴 합은 안 잰다(갈림을 지어내지 않는다).
+        """
+        parked = await self._parked_contracts()
+        return self._share_size_findings(size, parked=parked)
+
+    def _share_size_findings(self, size: int, *, parked: int | None = 0) -> list[dict[str, str]]:
         """몫 모드(T320 P4) 감사 — 거래소 계약 수와 **몫 합**이 같은가.
 
         Args:
             size: 거래소 보유 계약 수(절댓값).
+            parked: 청산을 미룬 몫이 거래소에 아직 든 계약(`_parked_contracts`). None 이면 모른다 —
+                이번 바퀴 합은 안 잰다.
 
         Returns:
             발견들. 대조가 못 가른 갈림(`share_mismatch`)은 바로, 합의 차이(`share_size_mismatch`)는
@@ -8783,8 +8942,10 @@ class LiveRunner:
             found.append(
                 {"code": "share_mismatch", "level": "error", "detail": self._share_mismatch}
             )
+        if parked is None:
+            return found
         shares = [item for item in self._session.ledger.records if item.outcome is Outcome.OPEN]
-        owed = sum(self._share_contracts(item) for item in shares)
+        owed = sum(self._share_contracts(item) for item in shares) + parked
         unknown = [item.trade_id for item in shares if self._share_contracts(item) <= 0]
         # 🔴 T852 C9 — "두 번 연속" 을 **횟수가 아니라 시간**으로 센다. 감사는 걸음 끝과 점검
         #    루프에서 따로 돌아, 진입 직후 1 초 안에 두 번 연달아 늦은 조회를 보면 "두 번" 이
@@ -12538,8 +12699,21 @@ class LiveRunner:
         #    시장가가 **남의 몫 계약**을 판다. 이름 있는 체결이 있으면 이미 나간 것으로 본다
         #    (손절 id 기억을 지우는 거두기 **전에** 본다 · 못 읽으면 예전 길 그대로).
         out_by = out_early
-        if out_by is None and size > 0:
+        # 🔴 T1225 결정 2 — 적게 보이는데(0 < 거래소 < 원장 몫 합) 방금 진입은 아니다. 예전에는
+        #    남은 만큼만 닫거나(0 이하면 "이미 나갔다") 내 몫 손절을 거둬, 다른 몫 손절이 방금
+        #    발동해 원장이 그 몫을 아직 든 때(T1199 · 13 ~ 53 초) **내 남은 계약이 손절 없이**
+        #    남았다(§3 13 번). 다른 몫이 없으면(`others == 0`) 미루지 않는다 — 적게 보이는 까닭
+        #    ①(다른 몫이 이미 나갔는데 원장이 든다)이 없어 미뤄도 얻을 것이 없고, 원장이 빈 채
+        #    감사가 `ledger_mismatch` 를 올리며 줄이는 행동만 늦는다(규칙 #8-1 · 독립 검토 덧).
+        short = others > 0 and 0 < held < mine + others
+        if out_by is None and (size > 0 or short):
             out_by = await self._share_out_by_name(now)
+        if (
+            short
+            and out_by is None
+            and await self._defer_short_exit(before, now, held=held, mine=mine, others=others)
+        ):
+            return False
         if size <= 0 or out_by is not None:
             self._log.warning(
                 "live_share_exit_gone",
@@ -12588,7 +12762,7 @@ class LiveRunner:
             )
             # 🔴 거둔 손절이 실제로는 사라졌을 수 있다(2026-09-30 SAND) — 되돌려 걸어 무방비를 막고,
             #    다음 걸음에 다시 닫는다. 거듭 막히면 손절만 두고 사람에게 넘긴다.
-            again = await self._arm_stop(now)
+            again = await self._rearm_share_stop(now)
             if again is not None:
                 self._log.error(
                     "live_share_exit_rearm_failed",
@@ -12625,7 +12799,7 @@ class LiveRunner:
             )
             await self._note_order(now.trade_id, role=role, status="rejected", error=detail[:180])
             # 🔴 거둔 몫 손절을 되돌려 건다 — 닫지도 못하고 손절도 없으면 그 몫은 무방비다.
-            again = await self._arm_stop(now)
+            again = await self._rearm_share_stop(now)
             if again is not None:
                 self._log.error(
                     "live_share_exit_rearm_failed",
@@ -12640,7 +12814,7 @@ class LiveRunner:
             # 일부만 나갔다 — 원장은 닫힌 그대로 두고(되돌리면 거래소와 크기가 갈린다), 남은
             # 만큼만 지키는 손절을 걸어 두고 곧 다시 닫는다.
             self._exit_left_map()[now.trade_id] = left
-            again = await self._arm_stop(dc_replace(now, contracts=left, add_contracts=0))
+            again = await self._rearm_share_stop(dc_replace(now, contracts=left, add_contracts=0))
             self._log.error(
                 "live_share_exit_partial",
                 payload={
@@ -12682,6 +12856,145 @@ class LiveRunner:
                 },
             )
         return True
+
+    async def _defer_short_exit(
+        self, before: TradeRecord, now: TradeRecord, *, held: int, mine: int, others: int
+    ) -> bool:
+        """적게 보이는 몫 청산을 **미룰지** 정한다 — 미루면 다시 닫기 줄에 올린다 (T1225 결정 2).
+
+        Args:
+            before: 판정 전에 열려 있던 몫(다시 닫을 때 그대로 넘긴다).
+            now: 원장이 닫은 그 몫.
+            held: 거래소 계약 수(절댓값).
+            mine: 이 몫 계약 수.
+            others: 다른 열린 몫 계약 합.
+
+        Returns:
+            참이면 미뤘다(부르는 쪽은 닫지 않고 거짓을 돌려준다 · 이 몫 손절은 그대로 걸려
+            있다). 거짓이면 예전 길로 간다 — 내 몫이 줄었다는 이름 있는 증거가 있거나, 미룬 지
+            `SHARE_SHORT_DEFER_S` 가 지났다.
+
+        Note:
+            적게 보이는 까닭은 둘이다. ① 다른 몫이 거래소에서 이미 나갔는데 원장이 아직 든다
+            (그 몫 손절 발동 뒤 점검이 원장을 닫기까지 13 ~ 53 초 · T1199). ② 내 몫이 이미 (일부)
+            나갔다. ① 이면 지금 닫으면 덜 닫거나(남은 내 계약이 손절 없이 남는다) 아무것도 안
+            닫고 내 손절만 거둔다. ② 는 이름 있는 체결이 말해 준다(`_share_shrunk_by_name`) —
+            그때만 예전 길로 간다. 증거가 없으면 손절을 그대로 두고 `SHARE_STALE_RETRY_S` 뒤 다시
+            닫는다. 그사이 점검이 다른 몫을 원장에서 닫으면(미룬 몫의 계약을 셈에 넣는다 ·
+            `_parked_contracts`) 다음 시도가 내 몫을 다 닫는다.
+
+            ⛔ 끝없이 미루지 않는다(규칙 #8-1 — 줄이는 행동을 막지 않는다). 상한을 넘기면 오류
+            `live_share_exit_short_expired` 를 남기고 예전 길로 간다 — 그때 남는 계약은 계좌 대조의
+            덮기(`cover_uncovered`)가 원장 계획 손절로 덮는다.
+        """
+        first = self._exit_short_map().setdefault(now.trade_id, time.monotonic())
+        waited = time.monotonic() - first
+        evidence = await self._share_shrunk_by_name(now)
+        if evidence is not None:
+            self._exit_short_map().pop(now.trade_id, None)
+            self._log.warning(
+                "live_share_exit_short_explained",
+                payload={
+                    "trade_id": now.trade_id,
+                    "on_exchange": held,
+                    "others": others,
+                    "mine": mine,
+                    "by_name": evidence,
+                    "note": "내 몫이 줄었다는 이름 있는 체결이 있다 — 남은 만큼 닫는다",
+                },
+            )
+            return False
+        if waited >= SHARE_SHORT_DEFER_S:
+            # 처음 미룬 시각은 남긴다 — 예전 길이 막혀(손절 못 거둠 · 주문 거절) 다시 닫을 때 미룸이
+            # 새로 시작되지 않게. 끝나면 `_exit_settled` 가 지운다.
+            self._log.error(
+                "live_share_exit_short_expired",
+                payload={
+                    "trade_id": now.trade_id,
+                    "on_exchange": held,
+                    "others": others,
+                    "mine": mine,
+                    "waited_s": round(waited, 1),
+                    "cap_s": SHARE_SHORT_DEFER_S,
+                    "note": "적게 보이는 채 상한까지 갔다 — 예전 길(남은 만큼 닫기)로 간다 · 남는 "
+                    "계약은 계좌 대조가 원장 계획 손절로 덮는다(유예 뒤)",
+                },
+            )
+            return False
+        self._exit_state()[0][now.trade_id] = before
+        self._exit_due_map()[now.trade_id] = time.monotonic() + SHARE_STALE_RETRY_S
+        self._log.warning(
+            "live_share_exit_short_deferred",
+            payload={
+                "trade_id": now.trade_id,
+                "on_exchange": held,
+                "others": others,
+                "mine": mine,
+                "waited_s": round(waited, 1),
+                "cap_s": SHARE_SHORT_DEFER_S,
+                "note": "거래소가 원장 몫 합보다 적은데 내 몫이 줄었다는 이름 있는 증거가 없다 — "
+                "안 닫았다(내 몫 손절이 계속 지킨다) · 곧 다시 닫는다",
+            },
+        )
+        return True
+
+    async def _share_shrunk_by_name(self, held: TradeRecord) -> str | None:
+        """이 몫이 거래소에서 **줄었다는** 이름 있는 증거 — 다 나갔다는 증거보다 약한 쪽.
+
+        T1225 결정 2.
+
+        Args:
+            held: 닫으려는 몫.
+
+        Returns:
+            증거 이름(`"목표 지정가 체결"` · `"몫 손절 발동"` · `"우리 청산 체결"`). 없거나 못
+            읽으면 None — 부르는 쪽은 미룬다(손절 유지 · 상한 안).
+
+        Note:
+            - 이 몫 이름의 목표 지정가 체결 합이 원장이 아는 반익 · 잠그기 몫(`_half_closed`)보다
+              크다 — 원장 모르게 더 팔렸다.
+            - 발동한 조건부(`ao-{id}`)의 주인이 이 몫이다(일부 체결이어도).
+            - 우리 시장가 청산(`cl`) 체결이 있는데 일부 체결 기억(`_exit_left_map`)이 없다 — 응답을
+              못 받은 청산이 나갔다.
+
+            ⛔ 매매 id 만 맞는 진입 · 불타기 체결은 증거가 아니다(닫는 쪽 체결만 센다 ·
+            `closes_side`).
+        """
+        if not hasattr(self._orders, "recent_orders"):
+            return None
+        try:
+            rows = await self._recent_rows(fresh=True)
+        except Exception:
+            return None
+        filled = [row for row in rows if row.get("fill_price") and closes_side(row, held.direction)]
+
+        def got(row: Mapping[str, str]) -> int:
+            try:
+                return max(
+                    0, abs(int(str(row.get("size") or 0))) - abs(int(str(row.get("left") or 0)))
+                )
+            except ValueError:
+                return 0
+
+        sold_tp = sum(
+            got(row) for row in filled if self._names_mine(str(row.get("text", "")), held, "tp")
+        )
+        if sold_tp > _half_closed(held):
+            return "목표 지정가 체결"
+        sold_cl = sum(
+            got(row)
+            for row in filled
+            if _kind_after_trade(str(row.get("text", "")), held.trade_id) in ("cl", "close")
+        )
+        if sold_cl > 0 and held.trade_id not in self._exit_left_map():
+            return "우리 청산 체결"
+        fired = [row for row in filled if str(row.get("text", "")).startswith("ao-")]
+        if not fired:
+            return None
+        owners = await self._fired_stop_owners(fired)
+        if any(owners.get(str(row.get("text", ""))[3:]) == held.trade_id for row in fired):
+            return "몫 손절 발동"
+        return None
 
     async def _retry_share_exits(self) -> None:
         """막혔던 몫 청산을 다음 걸음에 다시 닫는다 (2026-09-30 SAND 사고).
@@ -12835,6 +13148,817 @@ class LiveRunner:
                 await self._reclose_share(before)
             await self._persist()
 
+    async def cover_uncovered(self) -> str:
+        """덮이지 않은 계약(축 D)에 **원장의 계획 손절**을 건다 — 계좌 대조가 유예 뒤에 부른다.
+
+        T1225 결정 1.
+
+        Returns:
+            `placed`(걸었다) · `closed`(그 손절선을 가격이 이미 지나 덮이지 않은 계약만 시장가로
+            닫았다) · `failed`(걸기 · 닫기 · 조회 실패 — 다음 대조가 다시 부른다) · `no_basis`
+            (원장 근거가 없어 안 걸었다) · `covered`(이미 덮였다) · `flat`(포지션 0) · `busy`
+            (걸음 중 · 방금 진입 · 방금 건 덮기의 목록 반영 대기) · `skipped`(그림자 · 관찰 전용 ·
+            어댑터가 못 한다).
+
+        Note:
+            🔴 사건(T1225 §3 13 번 · 11-17 SUI): 몫 청산이 덜 닫고 내 몫 손절을 거둬 계약이 손절
+            없이 남았고, 감사는 진입만 막은 채 사람을 8 시간 기다렸다. 사용자 결정(2026-12-07
+            "권장대로" · §5 결정 1 (b)): **원장 근거가 있을 때만** 그 기록의 손절 계획으로 감량
+            전용 몫 손절을 새 키(`UNCOVERED_STOP_LEG`)로 건다. 실현은 그 손절이 발동할 때뿐이다 —
+            사람 몰래 손익을 확정하지 않는다(손절선이 이미 지난 때만 최후 수단
+            `_panic_close_share` 와 같이 시장가 · `live_uncovered_stop_blown`).
+
+            근거(`_cover_basis`): 최근(`ADOPT_STOP_LOOKBACK`) 원장이 닫은 같은 방향 **시스템**
+            매매 하나 · 그 몫 손절은 거래소에 없고 · 끝난 주문 목록이 그 진입까지 닿고 · 이름 있는
+            청산 체결(우리 청산 · 목표 · 그 몫 손절 발동)이 그 계약을 다 못 닫았다. 거는 계약 수 =
+            min(덮이지 않은 계약 · 열린 몫과 미룬 몫 밖 계약 · 그 기록이 못 닫은 계약) · 덮기 합도
+            뒤의 둘을 안 넘는다. 값 = 그 기록의 거래소 손절 자리(`_guard_price` — touch 면
+            `planned_stop`)를 계약 눈금에 느슨한 쪽으로 맞춘 것(`_arm_stop` 과 같은 규칙) — 값을
+            새로 만들지 않는다.
+
+            ⛔ 안 거는 꼴(지금처럼 발견 · 진입 막음 · 사람): 몫 모드가 아니다(전량 손절 지킴이 ·
+            이어받기가 맡는다) · 덮이지 않은 계약이 열린 몫의 것이다(몫 손절 지킴이가 건다) ·
+            근거가 없거나 여럿이다(사람 주문 · 이어받은 몫 · 엔진 다리 · 목록이 진입까지 안 닿음).
+            까닭은 `live_uncovered_stop_no_basis`.
+
+            걸음 자물쇠 안에서 돈다(걸음 중이면 건너뛴다 · 다음 대조가 다시 부른다). 걸기 바로 앞에
+            포지션 · 조건부를 다시 읽어 그사이 닫혔거나 덮였으면 안 건다. 같은 근거에 방금
+            (`UNCOVERED_STOP_GRACE_S` 안) 걸었으면 목록이 아직 못 보여 줘도 또 걸지 않는다.
+        """
+        if self.observe_only or getattr(self, "shadow", False):
+            self._log.info(
+                "live_uncovered_stop_skipped",
+                payload={
+                    "symbol": self.instrument.symbol,
+                    "reason": "그림자 · 관찰 전용 판 — 주문을 내지 않는다",
+                },
+            )
+            return "skipped"
+        if self._stepping.locked():
+            return "busy"
+        async with self._stepping:
+            return await self._cover_uncovered_once()
+
+    async def _cover_uncovered_once(self) -> str:
+        """`cover_uncovered` 의 본체 — 걸음 자물쇠 안에서 돈다."""
+        orders = self._orders
+        if not self._shared:
+            return self._cover_no_basis("몫 모드가 아니다 — 전량 손절 지킴이 · 이어받기가 맡는다")
+        if (
+            not isinstance(orders, PositionAware)
+            or not isinstance(orders, StopAware)
+            or not hasattr(orders, "stops_for")
+        ):
+            self._log.info(
+                "live_uncovered_stop_skipped",
+                payload={
+                    "symbol": self.instrument.symbol,
+                    "reason": "어댑터가 포지션 · 조건부를 못 읽거나 몫 손절을 못 건다",
+                },
+            )
+            return "skipped"
+        if self._entry_fresh():
+            return "busy"  # 방금 든 계약이 아직 원장 · 손절에 안 실렸을 수 있다
+        try:
+            size = held_size(await orders.position_snapshot(self.instrument))
+            stops = await orders.open_stops(self.instrument)
+        except Exception as exc:
+            return self._cover_failed(None, f"포지션 · 조건부 조회 실패: {exc}")
+        if size == 0:
+            return "flat"
+        unread = "조건부 크기를 못 읽었다 — 덮인 계약을 셀 수 없다"
+        guard = covered(stops, size)
+        if guard == UNKNOWN:
+            return self._cover_no_basis(unread, held=size)
+        gap = abs(size) - guard
+        if gap <= 0:
+            return "covered"
+        owed = await self._owed_on_exchange(stops)
+        if abs(size) - owed <= 0:
+            return self._cover_no_basis(
+                "덮이지 않은 계약이 열린 몫의 것이다 — 몫 손절 지킴이가 건다",
+                held=size,
+                gap=gap,
+                owed=owed,
+            )
+        try:
+            rows = await self._recent_rows(fresh=True)
+        except Exception as exc:
+            return self._cover_failed(None, f"끝난 주문 조회 실패: {exc}")
+        waiting = getattr(self._session, "waiting_trade", None)
+        if waiting is not None and any(
+            row.get("fill_price") and _kind_after_trade(str(row.get("text", "")), waiting.trade_id)
+            for row in rows
+        ):
+            return "busy"  # 대기 진입 지정가가 채워졌는데 아직 원장에 안 옮겨졌다(30 초 점검)
+        basis, unclosed, why = await self._cover_basis(rows, stops, long=size > 0)
+        if basis is None:
+            return self._cover_no_basis(why, held=size, gap=gap, owed=owed)
+        sent = self._cover_sent_map().get(basis.trade_id)
+        if sent is not None and time.monotonic() - sent < UNCOVERED_STOP_GRACE_S:
+            return "busy"  # 방금 걸었다 — 목록 반영 전에 또 걸지 않는다
+        want = min(gap, abs(size) - owed, unclosed)
+        # 🔴 걸기 바로 앞에 다시 읽는다 — 그사이 닫혔거나(사람 · 다른 길) 덮였으면 안 건다.
+        try:
+            again = held_size(await orders.position_snapshot(self.instrument))
+            stops = await orders.open_stops(self.instrument)
+        except Exception as exc:
+            return self._cover_failed(basis, f"걸기 전 다시 읽기 실패: {exc}")
+        if again == 0 or (again > 0) != (size > 0):
+            self._log.info(
+                "live_uncovered_stop_skipped",
+                payload={
+                    "symbol": self.instrument.symbol,
+                    "trade_id": basis.trade_id,
+                    "reason": "걸기 전 다시 읽으니 포지션이 닫혔다(또는 방향이 바뀌었다)",
+                },
+            )
+            return "flat"
+        guard = covered(stops, again)
+        if guard == UNKNOWN:
+            return self._cover_no_basis(unread, held=again)
+        owed = await self._owed_on_exchange(stops)
+        want = min(want, abs(again) - guard)
+        # 🔴 독립 검토 발견 2 — 덮기 **합**(이미 건 것 + 더 걸 것)이 원장 밖 계약 · 근거 기록이 못
+        #    닫은 계약을 넘지 않는다. 더 걸 크기만 보면 틈이 다른 길(열린 몫 손절 빠짐)로 커질 때
+        #    이미 덮은 몫 위에 쌓여 남의 몫 계약을 근거의 계획값 밑에 둔다.
+        cap = min(abs(again) - owed, unclosed)
+        if want <= 0 or cap <= 0:
+            return "covered"
+        return await self._place_cover(
+            basis, want, stops, cap=cap, long=again > 0, held=again, owed=owed
+        )
+
+    async def _owed_on_exchange(self, stops: Sequence[Mapping[str, str]]) -> int:
+        """원장이 거래소에 있다고 아는 계약 — 열린 몫 + 청산을 미룬 몫(손절이 걸린 것) (T1225).
+
+        Args:
+            stops: 걸린 조건부 목록.
+
+        Returns:
+            계약 합.
+
+        Note:
+            🔴 몫 갈림(`_share_mismatch` — 몫 점검이 어느 몫이 나갔는지 못 가름 · 감사 합 갈림)
+            중에는 **손절이 목록에 없는 열린 몫**을 세지 않는다(독립 검토 발견 1). 그 몫은
+            거래소에서 이미 나갔는데 원장만 든 유령일 수 있고, 세면 남은 계약을 "열린 몫의 것" 으로
+            읽어 끝내 못 덮는다. 진짜로 남은 몫이어도 손해가 작다 — 제 손절은 몫 손절 지킴이가
+            다시 걸고, 덮기 크기는 근거 기록이 못 닫은 계약을 안 넘으며(감량 전용), 최악이 잠깐의
+            이중이다.
+            갈림이 없을 때는 넣지 않는다 — 지킴이가 손절을 다시 거는 몇 초 사이 남의 계획값으로 그
+            몫 계약을 덮지 않게.
+        """
+        opened = [item for item in self._session.ledger.records if item.outcome is Outcome.OPEN]
+        if getattr(self, "_share_mismatch", ""):
+            alive_ids = {str(row.get("id", "")) for row in stops} - {""}
+            alive = [str(row.get("text", "")) for row in stops]
+            opened = [item for item in opened if not self._share_stop_gone(item, alive_ids, alive)]
+        mine = sum(self._share_contracts(item) for item in opened)
+        return mine + (await self._parked_contracts(stops) or 0)
+
+    def _ledger_doubt(self, stops: Sequence[Mapping[str, str]]) -> str:
+        """원장 셈을 **지금 믿을 수 없는** 까닭 — 없으면 빈 문자열 (T1225 독립 검토 발견 1).
+
+        Args:
+            stops: 걸린 조건부 목록.
+
+        Returns:
+            몫 갈림(`_share_mismatch`) · 계약 수 모르는 열린 몫 · 손절이 목록에 없는 열린 몫 가운데
+            처음 본 것.
+
+        Note:
+            덮기 거두기 · 줄이기(`_tidy_covers`)는 이 동안 아무것도 안 한다 — 원장 밖 계약을
+            원장으로 세는데 원장이 틀렸으면 살아 있는 남은 계약의 덮기를 거둔다. 무방비보다 이중이
+            낫다.
+        """
+        mismatch = str(getattr(self, "_share_mismatch", "") or "")
+        if mismatch:
+            return f"몫 갈림 — {mismatch[:80]}"
+        alive_ids = {str(row.get("id", "")) for row in stops} - {""}
+        alive = [str(row.get("text", "")) for row in stops]
+        for item in self._session.ledger.records:
+            if item.outcome is not Outcome.OPEN:
+                continue
+            if self._share_contracts(item) <= 0:
+                return f"계약 수 모르는 열린 몫 {item.trade_id}"
+            if self._share_stop_gone(item, alive_ids, alive):
+                return f"손절이 목록에 없는 열린 몫 {item.trade_id}"
+        return ""
+
+    async def _cover_basis(
+        self, rows: Sequence[Mapping[str, str]], stops: Sequence[Mapping[str, str]], *, long: bool
+    ) -> tuple[TradeRecord | None, int, str]:
+        """덮이지 않은 계약의 **원장 근거** — 그 계약을 남긴 것으로 보이는 닫힌 시스템 매매 하나.
+
+        T1225 결정 1.
+
+        Args:
+            rows: 끝난 주문 목록(새로 읽은 것).
+            stops: 걸린 조건부 목록.
+            long: 거래소 포지션이 롱인가.
+
+        Returns:
+            (근거 기록 · 그 기록을 이름 있는 체결이 못 닫은 계약 수 · 근거가 없을 때의 까닭).
+            근거가 없으면 (None, 0, 까닭).
+
+        Note:
+            ⛔ 추정하지 않는다(D2). 후보가 둘 이상이거나, 목록이 어느 후보의 진입까지 안 닿아 그
+            후보의 이름 있는 체결을 다 셀 수 없으면 근거 없음이다 — 다른 매매의 계획을 남의 계약에
+            걸지 않는다. 사람(`HUMAN`) · 이어받은(`ADOPTED`) · AI 기록은 세션이 정한 계획이 아니라
+            후보가 아니다. 청산을 미룬 몫은 제 손절이 지키므로 후보가 아니다.
+
+            독립 검토 발견 4 — 강제청산(`LIQUIDATED`)으로 닫힌 기록은 후보가 아니다(강제청산 ·
+            ADL 체결엔 우리 이름이 없어 "다 못 닫았다" 로 잘못 읽힌다). 발동한 조건부(`ao-`)의
+            주인을 저장소에서 **못 읽었고** 주인 모를 발동 체결이 있으면 근거 없음이다 — 그 체결이
+            후보의 것일 수 있어 덜 세면 "다 못 닫았다" 로 읽는다.
+        """
+        want = Direction.LONG if long else Direction.SHORT
+        when = self._session.cursor
+        pending = self._exit_state()[0]
+        alive_ids = {str(row.get("id", "")) for row in stops} - {""}
+        alive = [str(row.get("text", "")) for row in stops]
+        fired = [
+            row
+            for row in rows
+            if str(row.get("text", "")).startswith("ao-") and row.get("fill_price")
+        ]
+        owners, read = await self._fired_stop_owners_read(fired) if fired else ({}, True)
+        if not read and any(str(row.get("text", ""))[3:] not in owners for row in fired):
+            return (
+                None,
+                0,
+                "발동한 손절의 주인을 저장소에서 못 읽었다 — 이름 있는 체결을 다 셀 수 없다",
+            )
+        found: list[tuple[TradeRecord, int]] = []
+        blind: list[str] = []
+        for item in self._session.ledger.records:
+            if item.outcome in _NOT_REALISED or item.actor is not Actor.SYSTEM:
+                continue
+            if item.outcome is Outcome.LIQUIDATED:
+                continue
+            if item.direction is not want or item.trade_id in pending:
+                continue
+            if item.closed_at is None or when - item.closed_at > ADOPT_STOP_LOOKBACK:
+                continue
+            whole = int(item.contracts) + int(item.add_contracts)
+            if whole <= 0 or item.planned_stop <= 0:
+                continue
+            if not self._share_stop_gone(item, alive_ids, alive):
+                continue  # 제 몫 손절이 아직 걸려 있다 — 그 계약은 덮여 있다(D5 몫)
+            if not _history_reaches(rows, item):
+                blind.append(item.trade_id)
+                continue
+            left = whole - _closed_by_name(rows, item, owners)
+            if left > 0:
+                found.append((item, left))
+        if len(found) == 1 and not blind:
+            return found[0][0], found[0][1], ""
+        if len(found) + len(blind) > 1:
+            names = ", ".join([item.trade_id for item, _ in found] + blind)
+            return None, 0, f"근거 후보가 여럿이다({names}) — 어느 계획인지 가르지 않는다"
+        if blind:
+            return (
+                None,
+                0,
+                f"끝난 주문 목록이 근거 후보({blind[0]})의 진입까지 안 닿는다 — "
+                "이름 있는 체결을 다 셀 수 없다",
+            )
+        return (
+            None,
+            0,
+            "최근 원장이 닫은 같은 방향 시스템 매매 가운데 이름 있는 체결이 다 못 닫은 것이 "
+            "없다 — 사람 주문 · 이어받은 몫 · 엔진 다리 · 지난 판의 계약일 수 있다",
+        )
+
+    async def _place_cover(
+        self,
+        basis: TradeRecord,
+        want: int,
+        stops: Sequence[Mapping[str, str]],
+        *,
+        cap: int,
+        long: bool,
+        held: int,
+        owed: int,
+    ) -> str:
+        """근거 기록의 계획 손절로 `want` 계약을 더 덮는다 — 덮기 키 하나에 크기를 모아 건다.
+
+        T1225 결정 1.
+
+        Args:
+            basis: 근거 기록.
+            want: 더 덮을 계약 수(덮이지 않은 계약 안).
+            stops: 걸기 전에 다시 읽은 조건부 목록.
+            cap: 덮기 **합**의 상한 — min(원장 밖 계약 · 근거 기록이 못 닫은 계약).
+            long: 거래소 포지션이 롱인가.
+            held: 걸기 전에 다시 읽은 거래소 포지션(부호 포함).
+            owed: 원장이 아는 계약(열린 몫 + 미룬 몫).
+
+        Returns:
+            `placed` · `covered`(같은 값 · 크기가 이미 있었다 · 상한까지 이미 덮었다) · `closed` ·
+            `failed` · `no_basis`.
+
+        Note:
+            같은 키(`UNCOVERED_STOP_LEG`)의 덮기가 이미 있으면 그 크기에 더해 **갈아 끼운다**
+            (어댑터의 몫 손절 규칙 — 새로 건 뒤 옛것을 거둔다 · 무방비보다 이중이 낫다). 키 하나라
+            겹쳐 쌓이지 않는다. 합은 `cap` 을 안 넘는다(독립 검토 발견 2).
+
+            값은 `_arm_stop` 과 같은 길(`_guard_price` → 눈금 느슨한 쪽)이다(발견 8) — touch 면
+            계획 손절, close 면(청산이 있는 시장) 보호 손절. 선언 94 가운데 close 가 4 라(12-07)
+            값 차가 0 이라고 못 한다 — 계획 손절을 그대로 걸면 close 매매법 기록의 남은 계약을
+            닿기만 해도 닫는다.
+        """
+        kind = OrderKind.STOP_LOSS.value
+        key = order_key(basis.trade_id, kind, UNCOVERED_STOP_LEG, self._run_key)
+        memo = self._cover_map()
+        known = memo.get(basis.trade_id, ("", 0))[0]
+        have = 0
+        for row in stops:
+            if not row.get("trigger_price"):
+                continue
+            if (known and str(row.get("id", "")) == known) or same_share(
+                str(row.get("text", "")), key
+            ):
+                with contextlib.suppress(ArithmeticError, ValueError):
+                    have += abs(int(Decimal(str(row.get("size") or 0))))
+        want = min(want, cap - have)
+        if want <= 0:
+            return "covered"  # 상한까지 이미 덮었다 — 남은 틈은 근거 밖(열린 몫 손절 등)이다
+        total = have + want
+        try:
+            spec = await self._contract_spec()
+        except Exception as exc:
+            return self._cover_failed(basis, f"계약 명세 조회 실패: {exc}")
+        tick = Decimal(str(spec.get("order_price_round", "0.1")))
+        price = _on_tick(self._guard_price(basis), tick, long=long)
+        place = self._orders.stops_for  # type: ignore[attr-defined]
+        try:
+            made = cast(
+                "str | None", await place(self.instrument, price, long=long, size=total, key=key)
+            )
+        except Exception as first:
+            if not any(label in str(first) for label in TRIGGER_REJECTED):
+                return self._cover_failed(basis, str(first))
+            # `_arm_stop` 과 같다 — 발동가 == 현재가 거절이면 한 눈금만 느슨하게 다시. 그래도 같은
+            # 소리면 가격이 이미 지났다.
+            loose = price - tick if long else price + tick
+            try:
+                made = cast(
+                    "str | None",
+                    await place(self.instrument, loose, long=long, size=total, key=key),
+                )
+            except Exception as again:
+                if any(label in str(again) for label in TRIGGER_REJECTED):
+                    return await self._cover_blown(basis, want, str(again), long=long)
+                return self._cover_failed(basis, str(again))
+            price = loose
+        self._cover_sent_map()[basis.trade_id] = time.monotonic()
+        if not made:
+            return "covered"  # 같은 값 · 같은 크기가 이미 걸려 있었다(목록이 아까 못 보여 줬다)
+        memo[basis.trade_id] = (str(made), total)
+        self._cover_long_map()[basis.trade_id] = long
+        confirmed: bool | None = None
+        with contextlib.suppress(Exception):
+            after = await cast("StopAware", self._orders).open_stops(self.instrument)
+            confirmed = any(str(row.get("id", "")) == str(made) for row in after)
+        self._log.warning(
+            "live_uncovered_stop_placed",
+            payload={
+                "symbol": self.instrument.symbol,
+                "trade_id": basis.trade_id,
+                "playbook": basis.playbook,
+                "direction": "롱" if long else "숏",
+                "contracts": want,
+                "total": total,
+                "stop": str(price),
+                "planned_stop": str(basis.planned_stop),
+                "on_exchange": held,
+                "owed": owed,
+                "stop_id": str(made),
+                "listed": confirmed,
+                "note": "원장이 닫은 그 매매의 계획 손절로 덮이지 않은 계약을 덮었다"
+                "(감량 전용 · 새 키) — 실현은 발동할 때뿐 · 원장 · 거래소 크기 갈림은 그대로 "
+                "사람이 본다",
+            },
+        )
+        self._fired("uncovered_stop", f"덮이지 않은 {want} 계약에 원장 계획 손절 {price} 을 걸었다")
+        await self._note_order(
+            basis.trade_id,
+            role=COVER_STOP_ROLE,
+            status="open",
+            order_id=str(made),
+            contracts=str(total),
+            price=price,
+        )
+        return "placed"
+
+    async def _cover_blown(self, basis: TradeRecord, want: int, error: str, *, long: bool) -> str:
+        """덮을 손절선을 가격이 **이미 지났다** — 최후 수단과 같이 덮이지 않은 계약만 시장가로.
+
+        Args:
+            basis: 근거 기록.
+            want: 덮이지 않은 계약 수(닫을 수의 상한).
+            error: 거래소 거절 문구.
+            long: 덮으려던 포지션이 롱인가.
+
+        Returns:
+            `closed`(다 닫았다) · `failed`(못 읽음 · 시장가 실패 · 일부만 체결 — 다음 대조가 다시) ·
+            `covered` · `flat`(던지기 전 다시 읽으니 닫을 것이 없다) · `no_basis`(스위치 꺼짐).
+
+        Note:
+            몫 손절 지킴이의 `StopBlownError → _panic_close_share` 와 같은 정책이다 — 그 손절이
+            걸려 있었다면 이미 발동했을 자리다(사용자 12-07 확정). 안전장치도 같은 수준으로 둔다
+            (독립 검토 발견 3): 던지기 **바로 앞에** 포지션 · 조건부 · 끝난 주문을 다시 읽어
+            닫을 수를 다시 세고(`_blown_amount`), 크기를 모르면 던지지 않는다. 응답의 체결 수를
+            보고(`_filled_of`) 다 닫았을 때만 `closed` 다 — 덜 닫혔으면 `failed` 로 돌려 다음 대조가
+            남은 만큼 다시 본다. 보낸 시각(`_cover_sent_map`)은 다 닫았을 때만 적는다 — 던지다
+            실패했는데 적으면 다음 대조가 유예 내내 "방금 보냈다" 로 건너뛴다.
+
+            주문 이름은 근거 기록의 청산(`cl`) · 다리 `UNCOVERED_STOP_LEG` 라 다시 셀 때 이름 있는
+            체결로 세어져(`_closed_by_name`) 두 번 닫지 않는다. 감량 전용 시장가라 넘쳐도 안
+            뒤집힌다. 던지기 앞에 `live_uncovered_stop_blown`(⚠️) · 다 닫으면
+            `live_uncovered_stop_closed`(정보) · 못 닫았을 때만 `live_uncovered_stop_failed`(⛔).
+        """
+        if not UNCOVERED_BLOWN_CLOSE:
+            return self._cover_no_basis(
+                "손절선이 이미 지났다 — 시장가로 닫지 않는다(UNCOVERED_BLOWN_CLOSE 꺼짐)",
+                contracts=want,
+            )
+        why = "덮을 원장 계획 손절선을 가격이 이미 지났다(T1225 결정 1)"
+        amount, reason = await self._blown_amount(basis, want, long=long)
+        if amount is None:
+            return self._cover_failed(basis, f"던지기 전 다시 읽기 실패 — 안 던졌다: {reason}")
+        if amount <= 0:
+            self._log.info(
+                "live_uncovered_stop_skipped",
+                payload={
+                    "symbol": self.instrument.symbol,
+                    "trade_id": basis.trade_id,
+                    "reason": f"던지기 전 다시 읽으니 닫을 것이 없다 — {reason}",
+                },
+            )
+            return "flat" if reason.startswith("포지션") else "covered"
+        # 로그를 먼저(P5) — 던질 것을 경고로 남긴다. `live_runner_panic_close`(몫 손절 지킴이의
+        # 최후 수단 · 점검이 ⛔ 로 센다)는 쓰지 않는다: 다 닫히면 이 일은 ⚠️ 이고(사람이 원장 ·
+        # 거래소 갈림을 본다), 못 닫았을 때만 `live_uncovered_stop_failed` 가 ⛔ 다.
+        self._log.warning(
+            "live_uncovered_stop_blown",
+            payload={
+                "symbol": self.instrument.symbol,
+                "trade_id": basis.trade_id,
+                "contracts": amount,
+                "stop": str(self._guard_price(basis)),
+                "why": why,
+                "error": error[:200],
+                "note": "손절선이 이미 지나 손절을 못 건다 — 최후 수단과 같이 덮이지 않은 "
+                "계약만 시장가로 닫는다(감량 전용)",
+            },
+        )
+        try:
+            done = await self._orders.submit_order(
+                close_order(
+                    basis, self.instrument, amount, run=self._run_key, revision=UNCOVERED_STOP_LEG
+                )
+            )
+        except Exception as exc:
+            await self._note_order(
+                basis.trade_id, role=COVER_CLOSE_ROLE, status="rejected", error=str(exc)[:180]
+            )
+            return self._cover_failed(
+                basis,
+                f"🔴 덮기 손절도 시장가도 실패 — 덮이지 않은 계약이 무방비 · 다음 대조가 다시: "
+                f"{exc}",
+            )
+        self.orders += 1
+        got = self._filled_of(done, amount)
+        await self._note_order(
+            basis.trade_id,
+            role=COVER_CLOSE_ROLE,
+            status=done.status.value,
+            order_id=str(done.broker_order_id or ""),
+            contracts=str(got),
+        )
+        if got < amount:
+            self.failures += 1
+            self.last_error = f"덮기 시장가가 {amount} 가운데 {got} 만 체결 — 다음 대조가 다시"[
+                :200
+            ]
+            self._log.error(
+                "live_uncovered_stop_failed",
+                payload={
+                    "symbol": self.instrument.symbol,
+                    "trade_id": basis.trade_id,
+                    "closed": got,
+                    "left": amount - got,
+                    "status": done.status.value,
+                    "note": "시장가(IOC)가 일부만 체결됐다 — 남은 계약은 다음 대조가 다시 본다",
+                },
+            )
+            return "failed"
+        self._cover_sent_map()[basis.trade_id] = time.monotonic()
+        self.last_error = f"덮기 손절선이 이미 지나 {amount} 계약을 시장가로 닫았다"[:200]
+        self._log.info(
+            "live_uncovered_stop_closed",
+            payload={
+                "symbol": self.instrument.symbol,
+                "trade_id": basis.trade_id,
+                "contracts": got,
+                "status": done.status.value,
+                "order_id": str(done.broker_order_id or ""),
+            },
+        )
+        self._fired("uncovered_close", f"덮을 손절선이 이미 지나 {amount} 계약을 시장가로 닫았다")
+        return "closed"
+
+    async def _blown_amount(
+        self, basis: TradeRecord, want: int, *, long: bool
+    ) -> tuple[int | None, str]:
+        """지난 손절선 시장가로 **지금** 닫을 계약 수 — 던지기 바로 앞에 다시 읽어 센다.
+
+        Args:
+            basis: 근거 기록.
+            want: 처음 센 덮이지 않은 계약 수(상한).
+            long: 덮으려던 포지션이 롱인가.
+
+        Returns:
+            (닫을 수 · 까닭). 못 읽거나 크기를 모르면 (None, 까닭) — 부르는 쪽은 던지지 않는다
+            (`_panic_close_share` 처럼 추정해 던지면 남의 몫을 판다). 0 이면 닫을 것이 없다.
+
+        Note:
+            닫을 수 = min(처음 센 수 · 덮이지 않은 계약 · 원장 밖 계약 · 근거 기록을 이름 있는
+            체결이 못 닫은 계약). 포지션이 0 이거나 뒤집혔으면 0.
+        """
+        orders = self._orders
+        if not isinstance(orders, PositionAware) or not isinstance(orders, StopAware):
+            return None, "어댑터가 포지션 · 조건부를 못 읽는다"
+        try:
+            size = held_size(await orders.position_snapshot(self.instrument))
+            stops = await orders.open_stops(self.instrument)
+            rows = await self._recent_rows(fresh=True)
+        except Exception as exc:
+            return None, str(exc)[:140]
+        if size == 0 or (size > 0) != long:
+            return 0, "포지션이 닫혔거나 뒤집혔다"
+        guard = covered(stops, size)
+        if guard == UNKNOWN:
+            return None, "조건부 크기를 못 읽었다"
+        if not _history_reaches(rows, basis):
+            return None, "끝난 주문 목록이 근거 기록의 진입까지 안 닿는다"
+        fired = [
+            row
+            for row in rows
+            if str(row.get("text", "")).startswith("ao-") and row.get("fill_price")
+        ]
+        owners, read = await self._fired_stop_owners_read(fired) if fired else ({}, True)
+        if not read and any(str(row.get("text", ""))[3:] not in owners for row in fired):
+            return None, "발동한 손절의 주인을 저장소에서 못 읽었다"
+        owed = await self._owed_on_exchange(stops)
+        whole = int(basis.contracts) + int(basis.add_contracts)
+        unclosed = whole - _closed_by_name(rows, basis, owners)
+        amount = min(want, abs(size) - guard, abs(size) - owed, unclosed)
+        return max(0, amount), "덮였거나 원장 밖 계약 · 근거가 못 닫은 계약이 없다"
+
+    def _cover_no_basis(self, reason: str, **facts: int) -> str:
+        """덮기 손절을 **안 건** 까닭을 남긴다 — 발견 · 진입 막음은 그대로(사람)."""
+        self._log.error(
+            "live_uncovered_stop_no_basis",
+            payload={
+                "symbol": self.instrument.symbol,
+                "reason": reason,
+                **facts,
+                "note": "손절을 걸지 않았다 — 계좌 대조가 그 종목 진입을 막고 사람이 본다"
+                "(지금까지와 같음)",
+            },
+        )
+        return "no_basis"
+
+    def _cover_failed(self, basis: TradeRecord | None, error: str) -> str:
+        """덮기 손절을 못 걸었다 — 다음 대조가 다시 부른다(유예가 지난 채면 대조 주기마다)."""
+        self.failures += 1
+        self.last_error = f"덮이지 않은 계약에 손절을 못 걸었다: {error}"[:200]
+        self._log.error(
+            "live_uncovered_stop_failed",
+            payload={
+                "symbol": self.instrument.symbol,
+                "trade_id": None if basis is None else basis.trade_id,
+                "error": error[:200],
+                "note": "덮기 손절을 못 걸었다 — 다음 대조가 다시 부른다",
+            },
+        )
+        return "failed"
+
+    def _cover_map(self) -> dict[str, tuple[str, int]]:
+        """근거 매매 id → (건 덮기 손절 id · 그 크기) — 거두기 · 발동 주인 찾기에 쓴다."""
+        return cast("dict[str, tuple[str, int]]", self.__dict__.setdefault("_cover_stops", {}))
+
+    def _cover_sent_map(self) -> dict[str, float]:
+        """근거 매매 id → 덮기를 마지막으로 보낸 monotonic 시각 — 목록 반영 전 두 번 걸기 막기."""
+        return cast("dict[str, float]", self.__dict__.setdefault("_cover_sent", {}))
+
+    def _cover_spare_map(self) -> dict[str, float]:
+        """근거 매매 id → 덮던 계약이 사라진 것을 처음 본 monotonic 시각 (`_tidy_covers`)."""
+        return cast("dict[str, float]", self.__dict__.setdefault("_cover_spare", {}))
+
+    def _cover_long_map(self) -> dict[str, bool]:
+        """근거 매매 id → 덮기를 건 때 포지션이 롱이었나 (독립 검토 발견 7).
+
+        포지션이 뒤집힌 뒤 덮기를 그 새 방향으로 갈아 끼우면 옛 근거의 계획값이 반대편 계약에
+        걸린다 — 거둘지 줄일지를 가르는 데 건 때의 방향을 쓴다.
+        """
+        return cast("dict[str, bool]", self.__dict__.setdefault("_cover_long", {}))
+
+    async def _tidy_covers(self) -> None:
+        """덮던 계약이 **다른 길로 사라졌으면** 그 덮기 손절을 거둔다 — 열린 몫 계약을 닫지 않게.
+
+        T1225 결정 1.
+
+        Note:
+            덮기 손절은 감량 전용이라 포지션 전체에서 그 크기만큼 닫는다. 덮던 남은 계약을 사람이
+            닫거나 다른 길이 치우면, 남은 덮기가 나중에 열린 몫의 계약을 그 옛 계획 값에서 닫는다.
+            원장 밖 계약(거래소 - 열린 몫 - 미룬 몫)이 덮기 크기보다 적은 채
+            `UNCOVERED_STOP_GRACE_S` 넘게 이어지면 — 한 번 본 것으로는 안 고친다(원장 반영 지연 ·
+            T1199 13 ~ 53 초) — 원장 밖 계약이 아직 있으면 **같은 키 · 같은 값으로 그 크기만
+            갈아 끼우고**(`_resize_cover` · 통째로 거두면 남은 계약이 다음 유예 동안 무방비다),
+            0 이면 거둔다. 덮기가 여럿이면 원장 밖 계약을 기억 순서대로 나눠 준다.
+
+            ⚠️ 이 판이 **건 것만** 본다(기억 · `_cover_map`). 판이 다시 뜨면 기억이 비어 옛 덮기는
+            여기서 안 거둔다 — 포지션이 0 이 되면 남은 주문 거두기(`_sweep_after_close`)가 받고, 그
+            전에는 거래소 목록에 남는다(T1225 문서 남은 일).
+
+            🔴 원장을 못 믿는 동안(`_ledger_doubt` — 몫 갈림 · 계약 수 모르는 열린 몫 · 손절이
+            목록에 없는 열린 몫)은 거두지도 줄이지도 않는다(독립 검토 발견 1). 원장 밖 계약을
+            원장으로 세는데, 거래소에서 나간 유령 몫을 원장이 들고 있으면 원장 밖 계약이 음수로 보여
+            살아 있는 남은 계약의 덮기를 거둔다. 유예도 그동안 다시 센다. 포지션이 **건 때와 반대
+            방향**이면 줄이지 않고 유예 뒤 거둔다(발견 7 — 옛 근거의 계획값을 반대편 계약에 걸지
+            않는다).
+        """
+        memo = self._cover_map()
+        if not memo or self.observe_only:
+            return
+        orders = self._orders
+        if not isinstance(orders, PositionAware) or not isinstance(orders, StopAware):
+            return
+        try:
+            size = held_size(await orders.position_snapshot(self.instrument))
+            stops = await orders.open_stops(self.instrument)
+        except Exception as exc:
+            self._log.warning(
+                "live_uncovered_stop_tidy_unreadable", payload={"error": str(exc)[:140]}
+            )
+            return
+        listed = {str(row.get("id", "")): row for row in stops}
+        listed.pop("", None)
+        doubt = self._ledger_doubt(stops)
+        spare = abs(size) - await self._owed_on_exchange(stops) if size and not doubt else 0
+        room = spare  # 덮기 여럿이면 원장 밖 계약을 차례로 나눠 준다
+        first_seen = self._cover_spare_map()
+        sides = self._cover_long_map()
+        for trade_id, (stop_id, contracts) in list(memo.items()):
+            if stop_id not in listed:
+                memo.pop(trade_id, None)
+                first_seen.pop(trade_id, None)
+                sides.pop(trade_id, None)
+                self._log.info(
+                    "live_uncovered_stop_gone",
+                    payload={
+                        "trade_id": trade_id,
+                        "stop_id": stop_id,
+                        "note": "덮기 손절이 목록에 없다(발동 · 만료 · 사람 · 남은 주문 "
+                        "거두기) — 기억을 지운다",
+                    },
+                )
+                continue
+            if doubt:
+                if first_seen.pop(trade_id, None) is not None:
+                    self._log.info(
+                        "live_uncovered_stop_tidy_held",
+                        payload={
+                            "trade_id": trade_id,
+                            "stop_id": stop_id,
+                            "doubt": doubt,
+                            "note": "원장을 못 믿는 동안은 덮기를 거두지도 줄이지도 않는다 — "
+                            "무방비보다 이중이 낫다",
+                        },
+                    )
+                continue
+            long = sides.get(trade_id, size > 0)
+            flipped = size != 0 and (size > 0) != long
+            if not flipped and room >= contracts:
+                room -= contracts
+                first_seen.pop(trade_id, None)
+                continue
+            since = first_seen.setdefault(trade_id, time.monotonic())
+            if time.monotonic() - since < UNCOVERED_STOP_GRACE_S:
+                if not flipped:
+                    room = max(0, room - contracts)
+                continue
+            if room > 0 and not flipped:
+                # 🔴 일부만 남았다 — 통째로 거두면 남은 계약이 다음 유예 동안 무방비다.
+                #    같은 키 · 같은 값으로 남은 크기만 갈아 끼운다(어댑터: 새로 건 뒤 옛것을 거둠).
+                keep = room
+                room = 0
+                await self._resize_cover(
+                    trade_id, listed[stop_id], keep, long=long, on_exchange=size
+                )
+                continue
+            cancel = getattr(orders, "cancel_stop", None)
+            if cancel is None:
+                continue
+            try:
+                await cancel(stop_id)
+            except Exception as exc:
+                self._log.warning(
+                    "live_uncovered_stop_withdraw_failed",
+                    payload={"trade_id": trade_id, "stop_id": stop_id, "error": str(exc)[:140]},
+                )
+                continue
+            memo.pop(trade_id, None)
+            first_seen.pop(trade_id, None)
+            sides.pop(trade_id, None)
+            self._log.warning(
+                "live_uncovered_stop_withdrawn",
+                payload={
+                    "trade_id": trade_id,
+                    "stop_id": stop_id,
+                    "covered": contracts,
+                    "spare": spare,
+                    "on_exchange": size,
+                    "flipped": flipped,
+                    "note": "덮던 남은 계약이 다른 길로 사라졌다(또는 포지션이 뒤집혔다) — 열린 "
+                    "몫 계약을 닫지 않게 거뒀다",
+                },
+            )
+
+    async def _resize_cover(
+        self,
+        trade_id: str,
+        row: Mapping[str, str],
+        keep: int,
+        *,
+        long: bool,
+        on_exchange: int,
+    ) -> None:
+        """덮기 손절을 **같은 키 · 같은 값**으로 `keep` 계약만 남게 갈아 끼운다 (T1225 결정 1).
+
+        Args:
+            trade_id: 근거 매매 id(덮기 키의 주인).
+            row: 지금 걸린 덮기 조건부 줄(값을 거기서 읽는다 — 새로 만들지 않는다).
+            keep: 남길 계약 수(원장 밖 계약 · 0 보다 크다).
+            long: 거래소 포지션이 롱인가.
+            on_exchange: 거래소 포지션(부호 포함 · 기록용).
+
+        Note:
+            어댑터 몫 손절 규칙(`stops_for` · 크기가 다르면 새로 건 뒤 옛것을 거둔다)을 그대로 쓴다.
+            값을 못 읽거나 갈아 끼우기가 던지면 옛 덮기를 **그대로 두고** 경고만 남긴다 — 무방비보다
+            이중이 낫다. 다음 점검이 다시 해 본다.
+        """
+        stop_id = str(row.get("id", ""))
+        key = order_key(trade_id, OrderKind.STOP_LOSS.value, UNCOVERED_STOP_LEG, self._run_key)
+        try:
+            price = Decimal(str(row.get("trigger_price") or ""))
+            place = self._orders.stops_for  # type: ignore[attr-defined]
+            made = cast(
+                "str | None",
+                await place(self.instrument, price, long=long, size=keep, key=key),
+            )
+        except Exception as exc:
+            self._log.warning(
+                "live_uncovered_stop_resize_failed",
+                payload={
+                    "trade_id": trade_id,
+                    "stop_id": stop_id,
+                    "keep": keep,
+                    "error": str(exc)[:140],
+                    "note": "갈아 끼우기 실패 — 옛 덮기를 그대로 둔다(무방비보다 이중) · 다음 "
+                    "점검이 다시 본다",
+                },
+            )
+            return
+        new_id = str(made) if made else stop_id
+        self._cover_map()[trade_id] = (new_id, keep)
+        self._cover_spare_map().pop(trade_id, None)
+        self._cover_sent_map()[trade_id] = time.monotonic()
+        self._log.warning(
+            "live_uncovered_stop_resized",
+            payload={
+                "trade_id": trade_id,
+                "old_stop_id": stop_id,
+                "stop_id": new_id,
+                "contracts": keep,
+                "stop": str(price),
+                "on_exchange": on_exchange,
+                "note": "덮던 계약 일부가 다른 길로 사라졌다 — 같은 값으로 남은 크기만 덮는다",
+            },
+        )
+        await self._note_order(
+            trade_id,
+            role=COVER_STOP_ROLE,
+            status="open",
+            order_id=new_id,
+            contracts=str(keep),
+            price=price,
+        )
+
     def _exit_state(self) -> tuple[dict[str, TradeRecord], dict[str, int]]:
         """막힌 몫 청산 대기줄과 미룬 횟수 — 생성자를 우회한 더블에도 안전하게 만든다."""
         state = self.__dict__
@@ -12854,12 +13978,59 @@ class LiveRunner:
         """몫 → 청산이 일부만 체결돼 **아직 닫을 계약 수** (T852 B1) — 더블에도 있게."""
         return cast("dict[str, int]", self.__dict__.setdefault("_exit_left", {}))
 
+    def _exit_short_map(self) -> dict[str, float]:
+        """적게 보여 미룬 몫 청산 → 처음 미룬 monotonic 시각 (T1225 결정 2) — 더블에도 있게."""
+        return cast("dict[str, float]", self.__dict__.setdefault("_exit_short_since", {}))
+
+    async def _parked_contracts(
+        self, stops: Sequence[Mapping[str, str]] | None = None
+    ) -> int | None:
+        """청산을 미룬 몫(원장은 닫음)이 거래소에 **아직 든** 계약 합 (T1225 결정 2).
+
+        Args:
+            stops: 이미 읽은 조건부 목록. None 이면 미룬 몫이 있을 때만 새로 읽는다.
+
+        Returns:
+            그 몫 손절이 아직 걸려 있는 미룬 몫들의 계약 합(일부 체결 기억이 있으면 남은 만큼).
+            미룬 몫이 없으면 0(거래소를 안 묻는다). 조건부 목록을 못 읽으면 None.
+
+        Note:
+            손절이 사라진 미룬 몫은 세지 않는다 — 그 몫은 거래소에서 이미 나갔을 수 있고, 다시
+            닫기가 이름 있는 체결로 가른다(`_share_out_by_name`). 원장에서 다시 열린 몫(목표 청산
+            되돌림)은 열린 몫으로 이미 세어진다.
+        """
+        pending = self._exit_state()[0]
+        if not pending:
+            return 0
+        opened = {
+            item.trade_id for item in self._session.ledger.records if item.outcome is Outcome.OPEN
+        }
+        parked = [before for trade_id, before in pending.items() if trade_id not in opened]
+        if not parked:
+            return 0
+        if stops is None:
+            if not isinstance(self._orders, StopAware):
+                return 0
+            try:
+                stops = await self._orders.open_stops(self.instrument)
+            except Exception:
+                return None
+        alive_ids = {str(row.get("id", "")) for row in stops} - {""}
+        alive = [str(row.get("text", "")) for row in stops]
+        left = self._exit_left_map()
+        return sum(
+            min(self._share_contracts(before), left.get(before.trade_id, 10**12))
+            for before in parked
+            if not self._share_stop_gone(before, alive_ids, alive)
+        )
+
     def _exit_settled(self, trade_id: str) -> None:
         """이 몫의 청산이 끝났다(닫았거나 이미 나갔다) — 미룬 흔적을 지운다."""
         self._exit_state()[1].pop(trade_id, None)
         self._exit_due_map().pop(trade_id, None)
         self._exit_stale_set().discard(trade_id)
         self._exit_left_map().pop(trade_id, None)
+        self._exit_short_map().pop(trade_id, None)
 
     def _queue_share_exit(self, before: TradeRecord, *, after: float, count: bool = True) -> None:
         """닫지 못한 몫 청산을 **다시 닫기 줄**에 올린다 — 감시 루프가 `after` 초 뒤 다시 닫는다.
@@ -13840,6 +15011,32 @@ class LiveRunner:
         if guard_of is None:
             return held.planned_stop
         return cast("Decimal", guard_of(held))
+
+    async def _rearm_share_stop(self, held: TradeRecord) -> Exception | None:
+        """청산이 막혀 거둔 몫 손절을 **되돌려 걸고** 그 id 를 저장소에 남긴다 (T1225 발견 4).
+
+        Args:
+            held: 다시 지킬 몫(일부 체결이면 남은 계약만 든 사본 · trade_id 는 같다).
+
+        Returns:
+            `_arm_stop` 의 실패. 걸었으면 None.
+
+        Note:
+            `_guard_stop` 은 손절을 걸 때마다 id 를 `_note_order` 로 남긴다 — 발동 체결(`ao-{id}`)의
+            주인을 재기동 뒤에도 잇는 유일한 열쇠다(`stop_owners`). 청산 길의 되돌려 걸기는
+            `_arm_stop` 만 불러 그 줄이 없었다. 그 손절이 발동한 뒤 판이 다시 뜨면 그 체결을 주인
+            모를 것으로 읽어, 덮기가 닫힌 몫을 "이름 있는 체결이 다 못 닫았다" 로 세었다(유령 근거).
+        """
+        failed = await self._arm_stop(held)
+        if failed is None:
+            await self._note_order(
+                held.trade_id,
+                role="손절",
+                status="placed",
+                price=self._guard_price(held),
+                order_id=self._share_stop_ids.get(held.trade_id) or self._stop_id or "",
+            )
+        return failed
 
     async def _arm_stop(self, held: TradeRecord) -> Exception | None:
         """손절을 건다 — **본절이 문턱에 걸리면 1틱 띄워** 한 번 더 시도한다.
