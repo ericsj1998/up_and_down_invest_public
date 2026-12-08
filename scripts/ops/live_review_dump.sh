@@ -3,7 +3,7 @@
 #   사용: pull_live_review.sh 가 올려서 `bash /tmp/live_review_dump.sh <DAYS>` 로 부른다. 사람이 직접 부를 일은 없다.
 #
 # 🔴 전제(사용자 2026-10-09): 라이브에는 부하가 거의 없어야 한다.
-#   - psql 읽기 5번(실계좌 판 · 매매 · 주문 · 막힌 후보 event_logs(T562) · 수십 ~ 수백 줄)
+#   - psql 읽기 9번(실계좌 판 · 매매 · 주문 · 막힌 후보 event_logs(T562) + 표준 줄 넷(T1259 · 9 절) · 수십 ~ 수백 줄)
 #   - 앱 로그 회전 파일(runlogs/app/*.jsonl · 최근 DAYS 일) 을 잡음 줄(HTTP · 봉 적재 · 아웃바운드) 빼고 복사
 #   - 거래소 조회 3 ~ 4번(자금 원장 · 끝난 주문 · 닫힌 포지션 · 포지션) — api 컨테이너 안 파이썬 한 번
 #   - 펀드 파일 읽기
@@ -124,6 +124,39 @@ H="$OUT/health.txt"
    replace(replace(e.payload_json::text, E'\t',' '), E'\n',' ')
    from event_logs e where e.event_type = 'session_candidate_blocked' and e.ts >= $SINCE
    order by e.ts" > "$OUT/blocked.tsv"
+
+# 9) 표준 매매 줄(T1259 · 2026-12-08) — 읽기 넷(SELECT 만 · 수십 ~ 수백 줄). 실패해도 나머지는 낸다(빈 파일 = "못 채움").
+#    9-1 원장 덧 칸(처음 손절 · 모형 비용 · 반익 까닭 · 쪽지) — to_jsonb 로 읽어 서버에 열이 없어도 깨지지 않는다
+"${PSQL[@]}" -c "select t.run_id, t.trade_id, coalesce(to_jsonb(t)->>'initial_stop',''), coalesce(to_jsonb(t)->>'cost_pct',''),
+   coalesce(to_jsonb(t)->>'half_by',''), replace(replace(coalesce(to_jsonb(t)->>'note',''), E'\t',' '), E'\n',' '),
+   -- 불타기 체결(계약 · 체결가) — 원장 entry 는 첫 몫 값이라 평단은 이 둘을 더해야 나온다(2026-12-04 ZEC)
+   coalesce(to_jsonb(t)->'add_json'->>'contracts',''), coalesce(to_jsonb(t)->'add_json'->>'fill','')
+   from wf_trades t join wf_runs r on r.id = t.run_id
+   where r.live and (t.opened_at >= $SINCE or t.closed_at is null or t.placed_at >= $SINCE)
+   order by t.placed_at" > "$OUT/trades_plus.tsv"
+#    9-2 계획 진입가 · 원한 계약 → 보낸 계약 · 쓸 돈(wf_calibration 진입 줄 · 덧붙이기만 표)
+"${PSQL[@]}" -c "select c.run_id, c.trade_id, coalesce(c.intended_price::text,''), coalesce(c.wanted_contracts::text,''),
+   coalesce(c.sent_contracts::text,''), to_char(c.created_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+   replace(replace(coalesce(c.extra_json::text,'{}'), E'\t',' '), E'\n',' ')
+   from wf_calibration c join wf_runs r on r.id = c.run_id
+   where r.live and c.kind = 'entry' and c.created_at >= $SINCE order by c.created_at" > "$OUT/calibration.tsv"
+#    9-3 청산 근거(event_logs 의 live_close_basis · 읽기만 · 규칙 8-2)
+"${PSQL[@]}" -c "select to_char(e.ts at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),
+   replace(replace(e.payload_json::text, E'\t',' '), E'\n',' ')
+   from event_logs e where e.event_type = 'live_close_basis' and e.ts >= $SINCE
+   order by e.ts" > "$OUT/close_basis.tsv"
+#    9-4 전 기간 닫힌 매매 요약 줄(다리별 기대 대 실계좌 표의 증거 · 근거 글 없이 값만)
+"${PSQL[@]}" -c "select t.run_id, r.symbol, t.trade_id, t.playbook, t.direction, coalesce(t.outcome,''),
+   coalesce(to_char(t.opened_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),''),
+   coalesce(to_char(t.closed_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),''),
+   t.entry, coalesce(t.exit_price::text,''), coalesce(to_jsonb(t)->>'initial_stop',''), coalesce(t.planned_stop::text,''),
+   t.leverage, coalesce(t.filled_leverage::text,''), coalesce(t.margin_used::text,''),
+   coalesce(t.funding_paid::text,''), coalesce(t.fee_actual::text,''), coalesce(t.half_price::text,''),
+   coalesce(to_jsonb(t)->>'cost_pct',''), coalesce(t.contracts::text,''),
+   coalesce(to_jsonb(t)->'add_json'->>'contracts',''), coalesce(to_jsonb(t)->'add_json'->>'fill','')
+   from wf_trades t join wf_runs r on r.id = t.run_id
+   where r.live and t.closed_at is not null and t.exit_price is not null
+   order by t.opened_at" > "$OUT/trades_all.tsv"
 
 wc -l "$OUT"/*.tsv "$OUT"/events.jsonl | sed 's|/tmp/live_review/||' >> "$OUT/meta.txt"
 tar -C /tmp -czf /tmp/live_review.tgz live_review

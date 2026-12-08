@@ -41,20 +41,26 @@ class TradeMoney:
     source: str
     """`exchange`(position_close) · `ledger`(진입 · 청산가 · 증거금 · 배율로 추정) · `none`."""
     r: Decimal | None
-    """실현 R = (청산가 - 진입가) ÷ (진입가 - 계획 손절) · 방향 맞춤. 손절 계획이 없으면 None."""
+    """실현 R = 평단에서 청산가까지의 움직임 ÷ 1R(첫 몫 진입가 ↔ 계획 손절) · 방향 맞춤.
+
+    불타기가 없으면 평단 = 진입가다(`Trade.r_of`). 손절 계획이 없으면 None.
+    """
 
 
 def _ledger_pnl(trade: Trade) -> Decimal | None:
+    # 원장 `entry` · 증거금 x 배율은 첫 몫 값이다 — 불타기가 있으면 평단과 전체 명목으로 센다
+    # (R 과 같은 셈 · T1259). 불타기가 없으면 (entry, 1) 이라 옛 값과 같다.
+    avg, scale = trade.entry_blend
     if (
-        trade.entry is None
+        avg is None
         or trade.exit_price is None
         or trade.margin_used is None
         or trade.leverage is None
-        or trade.entry == 0
+        or avg == 0
     ):
         return None
-    move = (trade.exit_price - trade.entry) / trade.entry
-    gross = (move if trade.is_long else -move) * trade.margin_used * trade.leverage
+    move = (trade.exit_price - avg) / avg
+    gross = (move if trade.is_long else -move) * trade.margin_used * trade.leverage * scale
     fees = trade.fee_actual or Decimal(0)
     funding = trade.funding_paid or Decimal(0)
     return gross - abs(fees) - funding

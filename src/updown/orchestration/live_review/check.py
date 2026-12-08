@@ -1368,7 +1368,7 @@ def story_of(
         now: 지금(UTC).
     """
     t = check.trade
-    entry = check.entry or (t.entry if t else None)
+    entry = check.entry or (t.avg_entry if t else None)
     long_ = check.size > 0
     held = (now - t.opened_at).total_seconds() / 3600 if t and t.opened_at else None
     mv = ret = None
@@ -1378,6 +1378,7 @@ def story_of(
     mfe, mae = _path(check, entry, bars_1h)
     r_now = to_stop = None
     if t and t.planned_stop and entry and check.mark:
+        # 여기 진입가는 거래소 포지션 값(불타기 뒤에는 평단)이다 — -1 이면 걸린 손절에 닿은 것.
         d = abs(entry - t.planned_stop)
         if d:
             r_now = ((check.mark - entry) if long_ else (entry - check.mark)) / d
@@ -1508,6 +1509,14 @@ def _position_table(checks: Sequence[PositionCheck]) -> list[str]:
     )
 
 
+def _entry_cell(t: Trade) -> str:
+    """진입가 칸 — 불타기 매매는 평단을 곁에 적는다(R 은 평단에서 센다 · 표준 매매 줄과 같다)."""
+    avg = t.avg_entry
+    if avg is None or avg == t.entry:
+        return _f(t.entry, 6)
+    return f"{_f(t.entry, 6)}(불타기 · 평단 {_f(avg, 6)})"
+
+
 def _trade_section(snap: Snapshot, trades: Sequence[TradeCheck], since: datetime) -> list[str]:
     closed = [c for c in trades if c.money.trade.closed]
     wins = sum(1 for c in closed if (c.money.pnl or 0) > 0)
@@ -1544,7 +1553,7 @@ def _trade_section(snap: Snapshot, trades: Sequence[TradeCheck], since: datetime
                 c.money.trade.leg,
                 c.money.trade.direction,
                 c.money.trade.outcome or "열림",
-                _f(c.money.trade.entry, 6),
+                _entry_cell(c.money.trade),
                 _f(c.money.trade.exit_price, 6),
                 _f(c.money.trade.planned_stop, 6),
                 f"{_f(c.money.pnl, sign=True)}({c.money.source})",
@@ -1701,8 +1710,12 @@ def render_check(
     previews: Sequence[tuple[datetime | None, str, dict[str, str]]],
     days: int,
     now: datetime,
+    extra_first: Sequence[str] = (),
 ) -> str:
-    """판단 재료 보고서(마크다운). 0 먼저 볼 것 → 1 지금 → 2 최근 매매 → 3 신호 · 이유."""
+    """판단 재료 보고서(마크다운). 0 먼저 볼 것 → 1 지금 → 2 최근 매매 → 3 신호 · 이유.
+
+    `extra_first` 는 0 절 끝에 덧붙일 줄이다(T1259 — 표준 매매 줄의 "결함 의심" 줄).
+    """
     since = now - timedelta(days=days)
     legend = "✅ 기준 안 · ⚠️ 확인 필요 · ⛔ 이상 · · 참고"
     out: list[str] = [
@@ -1714,6 +1727,7 @@ def render_check(
         "## 0. 먼저 볼 것",
         "",
         *_first_lines(rows, trades),
+        *extra_first,
         "",
         "## 1. 지금 라이브",
         "",

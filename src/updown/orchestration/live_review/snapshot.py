@@ -89,6 +89,40 @@ def when(v: object) -> datetime | None:
     return out if out.tzinfo else out.replace(tzinfo=UTC)
 
 
+def blended_entry(
+    entry: Decimal | None,
+    contracts: Decimal | None,
+    add_contracts: Decimal | None,
+    add_fill: Decimal | None,
+) -> tuple[Decimal | None, Decimal]:
+    """불타기까지 넣은 평단과 명목 배수.
+
+    원장 `entry` 는 첫 몫 체결가다 — 불타기(둘째 몫)가 있으면 실제 평단은 계약 수 무게 평균이고,
+    값 움직임 · 순 % · R 을 첫 몫 값으로 세면 돈(거래소 손익)과 부호까지 갈릴 수 있다
+    (2026-12-04 ZEC: 첫 몫 856.74 x 10 + 불타기 959.06 x 9 → 평단 905.21 · 청산 888.33).
+
+    Args:
+        entry: 첫 몫 체결가(원장 `entry`).
+        contracts: 첫 몫 계약 수.
+        add_contracts: 불타기 계약 수(없으면 None).
+        add_fill: 불타기 체결가(없으면 None).
+
+    Returns:
+        (평단, 명목 배수 = 전체 명목 ÷ 첫 몫 명목). 불타기가 없거나 값이 모자라면 (entry, 1).
+    """
+    if (
+        entry is None
+        or not contracts
+        or not add_contracts
+        or add_fill is None
+        or contracts <= 0
+        or add_contracts <= 0
+    ):
+        return entry, Decimal(1)
+    first, extra = entry * contracts, add_fill * add_contracts
+    return (first + extra) / (contracts + add_contracts), (first + extra) / first
+
+
 @dataclass(frozen=True, slots=True)
 class Trade:
     """실계좌 매매 한 줄 — 원장(`wf_trades`)의 사실만."""
@@ -120,11 +154,25 @@ class Trade:
     evidence: dict[str, Any] = field(default_factory=dict[str, Any])
     contract_adjust: Decimal | None = None
     """계약 손익 - 의도 손익(T606) — 옛 스냅샷 · 모형은 None."""
+    add_contracts: Decimal | None = None
+    add_fill: Decimal | None = None
+    """불타기 체결(계약 · 체결가 · 덤프 `trades_plus.tsv` · T1259) — 옛 스냅샷은 None."""
 
     @property
     def leg(self) -> str:
         """다리 이름 = 귀속 키의 `@` 앞 (`private_strategy`)."""
         return self.playbook.split("@", 1)[0]
+
+    @property
+    def entry_blend(self) -> tuple[Decimal | None, Decimal]:
+        """(평단, 명목 배수) — 불타기가 없으면 (원장 `entry`, 1). 셈은 `blended_entry`."""
+        first = None if self.contracts is None else Decimal(self.contracts)
+        return blended_entry(self.entry, first, self.add_contracts, self.add_fill)
+
+    @property
+    def avg_entry(self) -> Decimal | None:
+        """불타기까지 넣은 평단 — 원장 `entry` 는 첫 몫 체결가라 R · 돈 셈은 이 값으로 한다."""
+        return self.entry_blend[0]
 
     @property
     def is_long(self) -> bool:
@@ -145,11 +193,23 @@ class Trade:
         return d if d > 0 else None
 
     def r_of(self, price: Decimal) -> Decimal | None:
-        """가격 하나를 R 로 — 방향을 맞춘다(롱은 위가 +, 숏은 아래가 +)."""
+        """가격 하나를 R 로 — 방향을 맞춘다(롱은 위가 +, 숏은 아래가 +).
+
+        값 움직임은 **평단**에서 잰다(표준 매매 줄과 같은 셈 · T1259) — 불타기 매매를 첫 몫
+        체결가로 세면 R 은 + 인데 돈은 손실로 갈린다(2026-12-04 ZEC: R +0.55 대 -3.37 USDT).
+        1R(손절 거리)은 그대로 첫 몫 진입가 ↔ 계획 손절이다. 불타기가 없으면 옛 값과 같다.
+
+        Args:
+            price: R 로 바꿀 가격(청산가 · 봉의 고가 · 저가 등).
+
+        Returns:
+            R. 진입가나 계획 손절이 없으면 None.
+        """
         d = self.stop_distance
-        if d is None or self.entry is None:
+        avg = self.avg_entry
+        if d is None or avg is None or avg == 0:
             return None
-        move = (price - self.entry) / self.entry
+        move = (price - avg) / avg
         return (move if self.is_long else -move) / d
 
 
@@ -253,6 +313,8 @@ def load_snapshot(path: Path) -> Snapshot:
         for tok in meta.read_text(encoding="utf-8").split():
             if tok.startswith("at="):
                 taken = when(tok[3:])
+    # 불타기 체결은 원장 덧 칸 파일에만 있다 — 없으면(옛 덤프) 빈 값이고 평단 = 첫 몫 체결가.
+    adds = {r["trade_id"]: r for r in _rows(path / "trades_plus.tsv", PLUS_COLUMNS)}
     trades = [
         Trade(
             run_id=r["run_id"],
@@ -281,6 +343,8 @@ def load_snapshot(path: Path) -> Snapshot:
             half_at=when(r["half_at"]),
             evidence=_json(r["evidence_json"]),
             contract_adjust=dec(r.get("contract_adjust", "")),
+            add_contracts=dec(adds.get(r["trade_id"], {}).get("add_contracts")),
+            add_fill=dec(adds.get(r["trade_id"], {}).get("add_fill")),
         )
         for r in _rows(path / "trades.tsv", TRADE_COLUMNS)
     ]
@@ -337,6 +401,190 @@ def load_snapshot(path: Path) -> Snapshot:
         events=events,
         exchange=exchange,
         blocked=_blocked(path / "blocked.tsv"),
+    )
+
+
+PLUS_COLUMNS = (
+    "run_id",
+    "trade_id",
+    "initial_stop",
+    "cost_pct",
+    "half_by",
+    "note",
+    "add_contracts",
+    "add_fill",
+)
+CALIBRATION_COLUMNS = (
+    "run_id",
+    "trade_id",
+    "intended_price",
+    "wanted_contracts",
+    "sent_contracts",
+    "created_at",
+    "extra_json",
+)
+CLOSED_COLUMNS = (
+    "run_id",
+    "symbol",
+    "trade_id",
+    "playbook",
+    "direction",
+    "outcome",
+    "opened_at",
+    "closed_at",
+    "entry",
+    "exit_price",
+    "initial_stop",
+    "planned_stop",
+    "leverage",
+    "filled_leverage",
+    "margin_used",
+    "funding_paid",
+    "fee_actual",
+    "half_price",
+    "cost_pct",
+    "contracts",
+    "add_contracts",
+    "add_fill",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedTrade:
+    """전 기간 닫힌 매매 요약 한 줄(`trades_all.tsv` · T1259) — 다리별 기대 대 실계좌 표의 증거."""
+
+    run_id: str
+    symbol: str
+    trade_id: str
+    playbook: str
+    direction: str
+    outcome: str
+    opened_at: datetime | None
+    closed_at: datetime | None
+    entry: Decimal | None
+    exit_price: Decimal | None
+    initial_stop: Decimal | None
+    planned_stop: Decimal | None
+    leverage: Decimal | None
+    filled_leverage: Decimal | None
+    margin_used: Decimal | None
+    funding_paid: Decimal | None
+    fee_actual: Decimal | None
+    half_price: Decimal | None
+    contracts: Decimal | None = None
+    """첫 몫 계약 수."""
+    add_contracts: Decimal | None = None
+    add_fill: Decimal | None = None
+    """불타기 체결(계약 · 체결가) — 원장 `entry` 는 첫 몫 값이다."""
+
+    @property
+    def leg(self) -> str:
+        """다리 이름 = 귀속 키의 `@` 앞."""
+        return self.playbook.split("@", 1)[0]
+
+    @property
+    def is_long(self) -> bool:
+        """롱인가 — `Trade.is_long` 과 같은 식."""
+        return self.direction.strip().upper() in ("LONG", "L", "BUY", "롱", "매수")
+
+
+@dataclass(frozen=True, slots=True)
+class Extras:
+    """표준 매매 줄(T1259)이 더 읽는 재료 — 덤프 9 절. 파일이 없으면(옛 덤프) 그 칸은 None.
+
+    None(파일 없음 = "못 채움")과 빈 값(받았는데 줄이 없음)을 가른다.
+    """
+
+    plus: dict[str, dict[str, str]] | None
+    """매매 id → 원장 덧 칸(`initial_stop` · `cost_pct` · `half_by` · `note`)."""
+    calibration: dict[str, dict[str, Any]] | None
+    """매매 id → 진입 보정 줄(`intended_price` · `wanted_contracts` · `sent_contracts` · `extra`)."""  # noqa: E501
+    close_basis: dict[str, dict[str, Any]] | None
+    """매매 id → 청산 근거(`event_logs` `live_close_basis` payload · 마지막 줄)."""
+    closed_all: list[ClosedTrade] | None
+    """전 기간 닫힌 매매 요약."""
+    evidence: dict[str, str]
+    """매매 id → 근거 글(`evidence_json` 의 `detail` 을 이은 것 · 탐지기 문장 그대로)."""
+
+
+def _evidence_text(text: str) -> str:
+    try:
+        got: object = json.loads(text) if text.strip() else []
+    except json.JSONDecodeError:
+        return ""
+    rows = cast("list[object]", got) if isinstance(got, list) else []
+    parts = [
+        str(cast("dict[str, Any]", r).get("detail") or "") for r in rows if isinstance(r, dict)
+    ]
+    return " / ".join(p for p in parts if p)
+
+
+def load_extras(path: Path) -> Extras:
+    """표준 줄 재료를 읽는다 — 없는 파일은 None(그 칸은 보고서가 "못 채움" 으로 적는다).
+
+    Args:
+        path: 스냅샷 폴더.
+
+    Returns:
+        `Extras`. 같은 매매 id 가 여러 줄이면 마지막 줄(가장 새 것)을 쓴다.
+    """
+    path = path.resolve()
+
+    def _keyed(name: str, columns: tuple[str, ...]) -> dict[str, dict[str, str]] | None:
+        p = path / name
+        if not p.exists():
+            return None
+        return {r["trade_id"]: r for r in _rows(p, columns) if r["trade_id"]}
+
+    plus = _keyed("trades_plus.tsv", PLUS_COLUMNS)
+    cal_rows = _keyed("calibration.tsv", CALIBRATION_COLUMNS)
+    calibration: dict[str, dict[str, Any]] | None = None
+    if cal_rows is not None:
+        calibration = {k: {**r, "extra": _json(r["extra_json"])} for k, r in cal_rows.items()}
+    basis: dict[str, dict[str, Any]] | None = None
+    bp = path / "close_basis.tsv"
+    if bp.exists():
+        basis = {}
+        for r in _rows(bp, BLOCKED_COLUMNS):
+            payload = _json(r["payload_json"])
+            tid = str(payload.get("trade_id") or "")
+            if tid:
+                basis[tid] = payload
+    closed: list[ClosedTrade] | None = None
+    cp = path / "trades_all.tsv"
+    if cp.exists():
+        closed = [
+            ClosedTrade(
+                run_id=r["run_id"],
+                symbol=r["symbol"],
+                trade_id=r["trade_id"],
+                playbook=r["playbook"],
+                direction=r["direction"],
+                outcome=r["outcome"],
+                opened_at=when(r["opened_at"]),
+                closed_at=when(r["closed_at"]),
+                entry=dec(r["entry"]),
+                exit_price=dec(r["exit_price"]),
+                initial_stop=dec(r["initial_stop"]),
+                planned_stop=dec(r["planned_stop"]),
+                leverage=dec(r["leverage"]),
+                filled_leverage=dec(r["filled_leverage"]),
+                margin_used=dec(r["margin_used"]),
+                funding_paid=dec(r["funding_paid"]),
+                fee_actual=dec(r["fee_actual"]),
+                half_price=dec(r["half_price"]),
+                contracts=dec(r["contracts"]),
+                add_contracts=dec(r["add_contracts"]),
+                add_fill=dec(r["add_fill"]),
+            )
+            for r in _rows(cp, CLOSED_COLUMNS)
+        ]
+    evidence = {
+        r["trade_id"]: _evidence_text(r["evidence_json"])
+        for r in _rows(path / "trades.tsv", TRADE_COLUMNS)
+    }
+    return Extras(
+        plus=plus, calibration=calibration, close_basis=basis, closed_all=closed, evidence=evidence
     )
 
 

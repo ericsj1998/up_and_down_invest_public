@@ -127,7 +127,9 @@ def grid_outcome(
     Returns:
         결과 R. 계산 불가면 None.
     """
-    if trade.stop_distance is None or trade.entry is None or trade.opened_at is None:
+    # 격자 가격도 `r_of` 와 같은 바닥(평단)에서 잰다 — 불타기가 없으면 평단 = 진입가라 옛 값과 같다.
+    entry = trade.avg_entry
+    if trade.stop_distance is None or entry is None or trade.opened_at is None:
         return None
     path = [b for b in bars if b.ts >= trade.opened_at or _covers(bars, b, trade.opened_at)]
     if horizon is not None:
@@ -136,8 +138,8 @@ def grid_outcome(
         return None
     d = trade.stop_distance
     sign = Decimal(1) if trade.is_long else Decimal(-1)
-    tp_px = trade.entry * (1 + sign * tp_r * d)
-    sl_px = trade.entry * (1 - sign * sl_r * d)
+    tp_px = entry * (1 + sign * tp_r * d)
+    sl_px = entry * (1 - sign * sl_r * d)
     for bar in path:
         hit_sl = bar.low <= sl_px if trade.is_long else bar.high >= sl_px
         hit_tp = bar.high >= tp_px if trade.is_long else bar.low <= tp_px
