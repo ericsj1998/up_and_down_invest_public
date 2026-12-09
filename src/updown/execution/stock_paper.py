@@ -203,6 +203,14 @@ def _text(value: Decimal) -> str:
     return format(value.normalize(), "f") if value else "0"
 
 
+def _row_time(row: dict[str, str]) -> float:
+    """마감 행의 시각(초) — 못 읽으면 -inf(어느 창에도 안 든다 · T1292)."""
+    try:
+        return float(row.get("time") or "nan")
+    except (TypeError, ValueError):
+        return float("-inf")
+
+
 def _book_from(raw: dict[str, Any]) -> _Book:
     """저장된 JSON 을 계좌로 되살린다 (`_book_payload` 의 역).
 
@@ -642,20 +650,32 @@ class StockPaperAdapter:
         return list(reversed(book.ledger))[:limit]
 
     async def position_closes(
-        self, instrument: Instrument, limit: int = 30
+        self,
+        instrument: Instrument,
+        limit: int = 30,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> list[dict[str, str]]:
         """이 종목의 마감 손익 행 — 최신순.
 
         Args:
             instrument: 종목.
-            limit: 최대 행 수.
+            limit: 최대 행 수 — 창(`since`)을 안 줄 때만 쓴다.
+            since: 이 시각부터의 행을 **전부** (T1292 · Gate 어댑터와 같은 모양). 장부가 다
+                들고 있어 창을 빠짐없이 채운다.
+            until: 창의 끝. None 이면 지금까지.
 
         Returns:
             Gate `position_closes` 와 같은 열쇠(`pnl`·`pnl_pnl`·`pnl_fee`·`pnl_fund`…)의 행들.
         """
         book = await self._book(instrument.market)
         rows = [row for row in book.closes if row.get("contract") == instrument.symbol]
-        return list(reversed(rows))[:limit]
+        if since is None:
+            return list(reversed(rows))[:limit]
+        lo = since.timestamp()
+        hi = until.timestamp() if until is not None else float("inf")
+        return [row for row in reversed(rows) if lo <= _row_time(row) <= hi]
 
     async def set_leverage(self, instrument: Instrument, leverage: Decimal) -> None:
         """주식은 배율 1 뿐이다 — 다른 값은 거절 (능력표 `leverage_allowed=false`).

@@ -25,7 +25,7 @@ Phase 0~1 동안 `OrderGateway` 는 **어떤 조건에서도** 어댑터를 반�
 """
 
 import contextlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Final, cast
 
@@ -40,6 +40,7 @@ from updown.marketdata.adapter import Capability
 from updown.marketdata.gate.adapter import GateAdapter
 from updown.marketdata.gate.mapping import to_contract
 from updown.marketdata.gate.trade_client import (
+    CLOSE_REACH_S,
     STOP_EXPIRATION_S,
     STOP_REFRESH_BEFORE_S,
     GateApiError,
@@ -879,14 +880,29 @@ class GatePaperAdapter:
             # T852 E5 — 배율이 바뀌면 묶인 증거금 · 쓸 수 있는 돈이 바뀐다. 나눠 쓰던 값을 버린다.
             forget_shared(f"{self._broker}:")
 
+    close_history_reach: timedelta = timedelta(seconds=CLOSE_REACH_S)
+    """창을 주고 물을 때 **빠짐없이** 받는다고 보는 가장 옛날까지의 길이.
+
+    T1292 · 추론(`CLOSE_REACH_S`). 감사(`_pnl_audit`)는 원장이 세는 첫 매매가 이보다 옛날이면
+    묻지 않고 "못 봄" 으로 말한다. 이 값을 안 밝힌 어댑터(바이낸스 · 주식 모의)는 창을 다 채워
+    준다고 보장하지 않는다 — 감사는 예전처럼 받은 것만 댄다."""
+
     async def position_closes(
-        self, instrument: Instrument, limit: int = 30
+        self,
+        instrument: Instrument,
+        limit: int = 30,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> list[dict[str, str]]:
         """닫힌 포지션의 **실현 손익** — 주문 이력에는 없는 값이다 (2026-08-19).
 
         Args:
             instrument: 대상 종목.
-            limit: 가져올 줄 수.
+            limit: 가져올 줄 수 — 창(`since`)을 안 줄 때만 쓴다.
+            since: 이 시각부터의 청산을 **빠짐없이** (T1292). None 이면 예전처럼 최근 `limit` 줄
+                (거래소 기본 창 = 최근 30 일).
+            until: 창의 끝. None 이면 지금.
 
         Returns:
             `{time, pnl, side, text, max_size, long/short_price, pnl_fee, pnl_fund …}` 목록.
@@ -895,8 +911,20 @@ class GatePaperAdapter:
         Note:
             ⚠️ **포지션 하나의 손익**이지 주문 하나의 손익이 아니다. 분할 청산이면 여러
             체결이 한 줄로 합쳐진다.
+
+            🔴 창을 주면 거래소의 한 번 창(30 일)을 조각으로 나눠 다 받는다
+            (`position_closes_between`). 안 주면 최근 30 일만 온다 — 감사가 30 일 넘은 원장
+            매매와 그것을 맞대 거짓 갈림을 냈다(2026-12-09 WLD · 원장 +4.49 대 거래소 +7.58
+            = 30 일 밖으로 나간 첫 매매 -3.09).
         """
-        rows = await self._trade.position_closes(to_contract(instrument), limit=limit)
+        contract = to_contract(instrument)
+        if since is None:
+            rows = await self._trade.position_closes(contract, limit=limit)
+        else:
+            end = until if until is not None else datetime.now(UTC)
+            rows = await self._trade.position_closes_between(
+                contract, since=int(since.timestamp()), until=int(end.timestamp()) + 1
+            )
         return [
             {
                 "time": str(row.get("time", "")),

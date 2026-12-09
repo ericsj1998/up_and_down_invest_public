@@ -532,6 +532,14 @@ PNL_AUDIT_INTERVAL = 300.0
 이유가 없다.
 """
 
+PNL_WINDOW_SLACK = timedelta(hours=1)
+"""회계 대조가 거래소에 묻는 창을 원장 첫 매매보다 **앞당기는** 여유 (T1292).
+
+원장 진입 시각은 5분봉 이름표라 실제 체결보다 앞서는 쪽이지만(`FEE_OPEN_SLACK_S`), 이어받은
+매매 · 시계 차이를 넉넉히 덮는다. 창 밖 남의 청산은 귀속(`attribute_closes`)이 어차피 뺀다 —
+넓혀도 값은 안 바뀐다.
+"""
+
 EXIT_WATCH_TICK = float(os.environ.get("LIVE_EXIT_WATCH_S", "5"))
 """보유 중 시세를 다시 보는 주기(초 · T816). 포지션이 없으면 `EXIT_WATCH_IDLE` 로 쉰다.
 
@@ -8975,6 +8983,34 @@ class LiveRunner:
         self._pnl_findings = found
         return found
 
+    def _audit_window_start(self, book: Ledger) -> datetime | None:
+        """회계 대조가 거래소에 물을 창의 시작 — **원장이 세는 창과 같게** (T1292).
+
+        Args:
+            book: 이 판의 원장.
+
+        Returns:
+            원장 매매 가운데 가장 이른 진입(없으면 청산) 시각 - `PNL_WINDOW_SLACK`. 재정렬
+            워터마크(`audit_since`)가 더 늦으면 그것. 든 매매가 하나도 없으면 None(예전처럼 창
+            없이 묻는다).
+
+        Note:
+            원장 쪽(`realized_cash - realized_anchor`)은 재기동해도 판의 첫 매매부터 다시 센다
+            (앵커는 재정렬 버튼만 옮기고 저장되지 않는다). 그러니 거래소 쪽도 거기부터 받아야
+            같은 매매들을 댄다.
+        """
+        times = [
+            item.opened_at or item.closed_at
+            for item in book.records
+            if item.opened_at is not None or item.closed_at is not None
+        ]
+        stamps = [at for at in times if at is not None]
+        if not stamps:
+            return None
+        start = min(stamps) - PNL_WINDOW_SLACK
+        since = self._session.audit_since
+        return max(start, since) if since is not None else start
+
     async def _pnl_audit(self) -> list[dict[str, str]]:
         """원장 실현 손익 vs **거래소 실현 손익** (T20 ①).
 
@@ -9006,6 +9042,16 @@ class LiveRunner:
             회계 갈림은 느리므로 `PNL_AUDIT_INTERVAL`(5분)마다만 새로 재고, 그 사이엔
             마지막 결과를 돌려준다 — 그래야 `accounting_ok` 가 유지된다. 손절·포지션
             점검은 이 스로틀 밖이라 여전히 30초다 (안전 직결 · 가중치 작음).
+
+            🔴 **두 쪽이 같은 창을 센다** (T1292 · 2026-12-10). 원장 쪽은 판의 첫 매매부터(앵커
+            뒤) 전부를 세는데, 거래소에는 창 없이 물어 **최근 30 일**만 받았다 — 30 일 넘은
+            매매가 거래소 쪽에서만 빠져 거짓 `pnl_drift` 가 났다(2026-12-09 WLD · 원장 +4.49 대
+            거래소 +7.58 = 빠진 첫 매매 -3.09). 부호가 갈리면 거짓 `pnl_sign_split` →
+            `accounting_ok` 거짓 → 펀드가 원장 실현을 30 일치 거래소 값으로 갈아끼워 브레이크
+            원장이 한 번 움직인다. 이제 원장이 세는 첫 매매(`_audit_window_start`)부터 지금까지를
+            거래소에 묻는다. 어댑터가 그만큼 옛날을 다 못 준다고 밝히면(`close_history_reach`)
+            묻지 않고 **"못 봄"**(`pnl_unaudited`)으로 말한다 — 반쪽을 맞대고 맞다고 하지
+            않는다(규칙 #8).
         """
         found: list[dict[str, str]] = []
         if not hasattr(self._orders, "position_closes"):
@@ -9030,11 +9076,34 @@ class LiveRunner:
         ours = [item for item in book.closed if item.gain_pct is not None]
         if not ours:
             return self._commit_pnl(found)
-        try:
-            closes = cast(
-                "list[dict[str, str]]",
-                await self._orders.position_closes(self.instrument),  # type: ignore[attr-defined]
+        # 🔴 T1292 — 거래소에 묻는 창 = 원장이 세는 창(판의 첫 매매 · 워터마크 뒤 ~ 지금).
+        start = self._audit_window_start(book)
+        now = datetime.now(UTC)
+        reach = getattr(self._orders, "close_history_reach", None)
+        if start is not None and isinstance(reach, timedelta) and now - start > reach:
+            # 거래소가 그만큼 옛날을 다 못 준다 — 묻지 않고 "못 봄". 반쪽 실측은 지운다
+            # (펀드 격리가 그 값을 원장 대신 쓰지 않게).
+            self._session.verified_realized = None
+            found.append(
+                {
+                    "code": "pnl_unaudited",
+                    "level": "warn",
+                    "detail": (
+                        f"못 봄 — 원장이 세는 첫 매매({start:%Y-%m-%d %H:%M} UTC)가 거래소 "
+                        f"청산 이력이 닿는 {reach.days}일 밖이다. 같은 창으로 못 맞대 손익 "
+                        "대조를 안 했다(맞다는 뜻이 아니다)"
+                    ),
+                }
             )
+            return self._commit_pnl(found)
+        try:
+            if start is None:
+                raw = await self._orders.position_closes(self.instrument)  # type: ignore[attr-defined]
+            else:
+                raw = await self._orders.position_closes(  # type: ignore[attr-defined]
+                    self.instrument, since=start, until=now
+                )
+            closes = cast("list[dict[str, str]]", raw)
         except Exception as exc:
             # ⚠️ 조회 실패는 **스로틀·캐시하지 않는다** — 일시적일 수 있으니 다음 걸음에
             #    다시 시도한다. 캐시하면 5분간 옛 회계를 붙들거나 갈림을 지운다.

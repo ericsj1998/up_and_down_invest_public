@@ -104,6 +104,15 @@ def clip_client_id(key: str) -> str:
     return clipped
 
 
+def _within(time_ms: str, since: int | None, until: int | None) -> bool:
+    """수입 이력 행의 시각(ms)이 `[since, until]`(초) 안인가 — 못 읽으면 안이 아니다 (T1292)."""
+    try:
+        at = float(time_ms) / 1000
+    except (TypeError, ValueError):
+        return False
+    return (since is None or at >= since) and (until is None or at <= until)
+
+
 class BinanceTradeClient:
     """서명 REST — 잔고·포지션·주문·조건부·레버리지·수입 이력.
 
@@ -416,15 +425,30 @@ class BinanceTradeClient:
             for row in cast("list[dict[str, Any]]", rows)
         ]
 
-    async def position_closes(self, symbol: str, *, limit: int = 30) -> list[dict[str, Any]]:
+    async def position_closes(
+        self,
+        symbol: str,
+        *,
+        limit: int = 30,
+        since: int | None = None,
+        until: int | None = None,
+    ) -> list[dict[str, Any]]:
         """실현 손익 이력 (`incomeType=REALIZED_PNL`) — 표시용.
 
         Args:
             symbol: `BTCUSDT`.
             limit: 최근 몇 건.
+            since: 이 시각(UTC 초) 앞의 행은 버린다 (T1292 · Gate 와 같은 모양의 창).
+                None 이면 안 거른다.
+            until: 이 시각(UTC 초) 뒤의 행은 버린다. None 이면 안 거른다.
 
         Returns:
-            Gate 호환 키로 옮긴 행들. 응답이 배열이 아니면 빈 목록.
+            Gate 호환 키로 옮긴 행들(`time` 은 거래소 그대로 ms). 응답이 배열이 아니면 빈 목록.
+
+        Note:
+            ⚠️ 창을 줘도 **거래소에 묻는 것은 예전 그대로**(최근 `limit` 건)이고 받은 것을
+            창으로 거르기만 한다 — 창을 빠짐없이 채운다고 보장하지 않는다. 그래서 바이낸스
+            어댑터는 `close_history_reach` 를 안 밝힌다(감사가 받은 것만 댄다 · 예전 동작).
         """
         rows = await self._request(
             "GET",
@@ -433,7 +457,7 @@ class BinanceTradeClient:
         )
         if not isinstance(rows, list):
             return []
-        return [
+        out = [
             {
                 "time": str(row.get("time", "")),
                 "pnl": str(row.get("income", "")),
@@ -443,6 +467,9 @@ class BinanceTradeClient:
             }
             for row in cast("list[dict[str, Any]]", rows)
         ]
+        if since is None and until is None:
+            return out
+        return [row for row in out if _within(row["time"], since, until)]
 
     async def order_book(self, symbol: str, limit: int = 20) -> dict[str, Any]:
         """호가창 — Gate `book_here` 호환 형태 `{bids: [{p, s}], asks: [...]}`.

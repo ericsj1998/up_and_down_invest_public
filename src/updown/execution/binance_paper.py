@@ -287,18 +287,34 @@ class BinancePaperAdapter:
         await self._trade.set_leverage(to_symbol(instrument), leverage)
 
     async def position_closes(
-        self, instrument: Instrument, limit: int = 30
+        self,
+        instrument: Instrument,
+        limit: int = 30,
+        *,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> list[dict[str, str]]:
         """실현 손익 이력 (표시용).
 
         Args:
             instrument: 종목.
             limit: 최근 몇 건.
+            since: 창의 시작 — Gate 어댑터와 같은 모양(T1292). 받은 것 가운데 이 앞의 행만 버린다.
+            until: 창의 끝. None 이면 안 거른다.
 
         Returns:
             거래소 원형 행을 값만 문자열로 — 손익 귀속은 `attribute_closes` 가 한다.
+
+        Note:
+            ⚠️ 바이낸스는 창을 줘도 거래소에 묻는 것이 예전 그대로(최근 `limit` 건)다 — 창을 빠짐없이
+            채운다고 보장하지 않으므로 `close_history_reach` 를 안 밝힌다(감사 동작은 예전 그대로).
         """
-        rows = await self._trade.position_closes(to_symbol(instrument), limit=limit)
+        rows = await self._trade.position_closes(
+            to_symbol(instrument),
+            limit=limit,
+            since=None if since is None else int(since.timestamp()),
+            until=None if until is None else int(until.timestamp()) + 1,
+        )
         return [{k: str(v) for k, v in row.items()} for row in rows]
 
     async def open_positions(self) -> list[dict[str, str]]:

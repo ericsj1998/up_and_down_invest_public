@@ -5,7 +5,7 @@
 # 🔴 전제(사용자 2026-10-09): 라이브에는 부하가 거의 없어야 한다.
 #   - psql 읽기 9번(실계좌 판 · 매매 · 주문 · 막힌 후보 event_logs(T562) + 표준 줄 넷(T1259 · 9 절) · 수십 ~ 수백 줄)
 #   - 앱 로그 회전 파일(runlogs/app/*.jsonl · 최근 DAYS 일) 을 잡음 줄(HTTP · 봉 적재 · 아웃바운드) 빼고 복사
-#   - 거래소 조회 3 ~ 4번(자금 원장 · 끝난 주문 · 닫힌 포지션 · 포지션) — api 컨테이너 안 파이썬 한 번
+#   - 거래소 조회 3 ~ 4번(자금 원장 · 끝난 주문 · 닫힌 포지션(25 일 조각마다 한 번 · T1292) · 포지션) — api 컨테이너 안 파이썬 한 번
 #   - 펀드 파일 읽기
 #   라이브 API 프로세스(HTTP)는 두드리지 않는다. 쓰기 없음. 시크릿은 어디에도 안 찍는다.
 set -uo pipefail
@@ -85,7 +85,27 @@ async def main() -> None:
     out["positions"] = await c.get_positions()
     out["account_book"] = await req("GET", f"/futures/{SETTLE}/account_book", params={"limit": "1000"})
     out["finished_orders"] = await req("GET", f"/futures/{SETTLE}/orders", params={"status": "finished", "limit": "1000"})
-    out["position_close"] = await req("GET", f"/futures/{SETTLE}/position_close", params={"limit": "1000", "from": str(since)})
+    # T1292 — 청산 이력은 한 번에 30 일까지만 온다(`from` 만 주면 from 부터 30 일 · 60 일 덤프가 앞 30 일만
+    #   받았다). 25 일 조각으로 나눠 from · to 를 둘 다 주고, 한 쪽(1000 줄)이 차면 offset 으로 넘긴다.
+    pcs, seen, capped = [], set(), False
+    begin, now_s = since, int(time.time()) + 1
+    while begin < now_s:
+        end = min(now_s, begin + 25 * 86400)
+        for page in range(10):
+            part = await req("GET", f"/futures/{SETTLE}/position_close", params={"limit": "1000", "offset": str(page * 1000), "from": str(begin), "to": str(end)})
+            for r in part:
+                k = (str(r.get("contract")), str(r.get("time_us") or r.get("time")), str(r.get("text")), str(r.get("pnl")))
+                if k not in seen:
+                    seen.add(k)
+                    pcs.append(r)
+            if len(part) < 1000:
+                break
+        else:
+            capped = True
+        begin = end
+    out["position_close"] = pcs
+    if capped:
+        out["position_close_capped"] = True
     # 라이브 점검(live-check · 2026-10-11) — 걸린 손절(조건부) · 대기 주문. 실패해도 나머지는 낸다.
     try:
         out["price_orders"] = await req("GET", f"/futures/{SETTLE}/price_orders", params={"status": "open"})

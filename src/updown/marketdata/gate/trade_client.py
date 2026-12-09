@@ -53,6 +53,24 @@ CAPITAL_SLICE_S: Final = 25 * 86400
 """입출금 조회 한 조각(초) — 거래소가 한 번에 주는 기간 안."""
 CAPITAL_REACH_S: Final = 175 * 86400
 """입출금 조회가 닿는 가장 옛날(초) — 거래소 한도 180 일 안(2026-11-06 실측: 넘으면 400)."""
+CLOSE_SLICE_S: Final = 25 * 86400
+"""청산 이력(`position_close`) 한 조각(초) — 거래소가 한 번에 주는 기간(30 일) 안 (T1292).
+
+🔴 2026-12-10 실측(라이브 점검 덤프 둘): `from` 만 주고 60 일 · 40 일 전을 물었더니 둘 다
+**`from` 부터 30 일까지만** 왔다(10-11 ~ 11-09 · 10-26 ~ 11-24). 시각 칸을 아예 안 주면
+지금부터 30 일 전까지만 온다(WLD 감사 경보가 그 매매 청산의 30 일 + 8 분 뒤에 떴다).
+공식 문서에는 기본 창이 적혀 있지 않다.
+"""
+CLOSE_REACH_S: Final = 175 * 86400
+"""청산 이력 조회가 닿는다고 보는 가장 옛날(초) — **추론**.
+
+같은 거래소 자금 원장의 실측 한도(180 일 · 넘으면 400)를 빌렸다. 청산 이력은 60 일 전까지
+실측으로 받았다(2026-12-09 덤프). 그보다 옛날을 묻는 판은 감사가 "못 봄" 으로 말한다
+(`live_runner._pnl_audit`) — 조용히 반쪽을 맞대지 않는다."""
+CLOSE_PAGE: Final = 100
+"""청산 이력 한 번에 받는 줄 수 — 거래소 기본값(최대 1000). 한 종목 25 일에 100 줄은 안 넘는다."""
+CLOSE_PAGES_MAX: Final = 20
+"""한 조각에서 넘겨 보는 쪽 수 상한 — 넘으면 자르지 않고 예외다(덜 받은 채 맞대면 거짓 대조)."""
 IDEMPOTENCY_PREFIX: Final = "t-"
 """주문 `text` 접두 — Gate 규격이다. 없으면 400 이다."""
 
@@ -504,6 +522,72 @@ class GateTradeClient:
         if not isinstance(found, list):
             raise GateApiError(f"청산 이력이 배열이 아니다: {type(found).__name__}")
         return cast("list[dict[str, Any]]", found)
+
+    async def position_closes_between(
+        self, contract: str, *, since: int, until: int
+    ) -> list[dict[str, Any]]:
+        """`[since, until]` 안의 청산 이력을 **빠짐없이** 받는다 — 조각 · 쪽 넘김 (T1292).
+
+        Args:
+            contract: 계약 이름.
+            since: 시작(UTC 초).
+            until: 끝(UTC 초).
+
+        Returns:
+            그 기간의 청산 행들(받은 그대로 · 조각 경계에서 겹친 줄은 한 번만).
+
+        Raises:
+            GateAuthError: 401.
+            GateApiError: 응답이 배열이 아니거나, 한 조각이 쪽 상한(`CLOSE_PAGES_MAX`)을
+                넘었다.
+
+        Note:
+            🔴 시각 칸 없이 물으면 최근 30 일만, `from` 만 주면 `from` 부터 30 일만 온다
+            (`CLOSE_SLICE_S` 실측). 그래서 기간을 30 일 안 조각으로 나눠 `from` · `to` 를 둘 다
+            주고, 한 조각이 한 쪽(`CLOSE_PAGE` 줄)을 채우면 `offset` 으로 다음 쪽을 받는다.
+            부르는 횟수 = 조각 수(보통 1 ~ 4).
+
+            ⛔ 보존 한도(`CLOSE_REACH_S`)를 넘는 옛날은 여기서 줄이지 않는다 — 줄이면 반쪽을
+            온전한 것처럼 돌려준다. 그 판단은 부르는 쪽(감사)이 한도를 보고 "못 봄" 으로 말한다.
+        """
+        rows: list[dict[str, Any]] = []
+        seen: set[tuple[str, ...]] = set()
+        begin = since
+        while begin < until:
+            end = min(until, begin + CLOSE_SLICE_S)
+            for page in range(CLOSE_PAGES_MAX):
+                part = await self._request(
+                    "GET",
+                    f"/futures/{SETTLE}/position_close",
+                    params={
+                        "contract": contract,
+                        "limit": str(CLOSE_PAGE),
+                        "offset": str(page * CLOSE_PAGE),
+                        "from": str(begin),
+                        "to": str(end),
+                    },
+                )
+                if not isinstance(part, list):
+                    raise GateApiError(f"청산 이력이 배열이 아니다: {type(part).__name__}")
+                page_rows = cast("list[dict[str, Any]]", part)
+                for row in page_rows:
+                    key = tuple(
+                        str(row.get(name, ""))
+                        for name in ("time_us", "time", "order_id", "text", "pnl", "side")
+                    )
+                    if key not in seen:
+                        seen.add(key)
+                        rows.append(row)
+                if len(page_rows) < CLOSE_PAGE:
+                    break
+            else:
+                cap = CLOSE_PAGES_MAX * CLOSE_PAGE
+                raise GateApiError(
+                    f"청산 이력이 한 조각({begin}~{end})에 {cap} 줄을 넘는다 "
+                    "— 덜 받은 채로 맞대지 않는다"
+                )
+            begin = end
+        return rows
 
     async def contract(self, contract: str) -> dict[str, Any]:
         """**주문이 나가는 곳**의 계약 명세 (2026-08-19 사고).
