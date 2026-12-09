@@ -140,6 +140,16 @@ class TwrLedger:
         return self._twr - Decimal(1)
 
     @property
+    def twr_index(self) -> Decimal:
+        """TWR 지수(시작 1) — 낙폭을 재는 그 값(읽기 전용 · 그림자 장부가 곱해 쓴다 · T1275)."""
+        return self._twr
+
+    @property
+    def twr_peak(self) -> Decimal:
+        """TWR 지수의 고점 — `drawdown_pct` 의 분모(읽기 전용 · T1275)."""
+        return self._twr_peak
+
+    @property
     def drawdown_pct(self) -> Decimal:
         """지금 **고점 대비 낙폭** % (TWR 기준 · 0 = 고점).
 

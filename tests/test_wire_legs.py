@@ -21,6 +21,7 @@ from updown.apps.api import rebalancer as rb
 from updown.common.domain.instrument import Timeframe
 from updown.orchestration.rebalancer.legs import FundLeg, declared_legs
 from updown.orchestration.rebalancer.live_adapter import SessionBridge
+from updown.orchestration.rebalancer.memory import FundMemory
 from updown.orchestration.rebalancer.wiring import wire_legs
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,6 +77,7 @@ def wired(path: Callable[[Any, tuple[FundLeg, ...]], None]) -> tuple[Any, ...]:
         ports=ports,
         isolate=_no_isolation,
         brake_drawdown=lambda: ledger.drawdown_pct / Decimal(100),
+        memory=FundMemory(),  # T1275 — 조정자의 펀드 기억(문이 읽고 쓴다)
     )
     path(coordinator, legs)
     return legs, ports, ledger

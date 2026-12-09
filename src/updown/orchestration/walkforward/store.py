@@ -88,8 +88,19 @@ def add_to_json(item: TradeRecord) -> JsonDict | None:
 
         ⭐ T1060 — 잠그기 줄(`locks` · 판정 · 몫 · 집행)도 같은 덩어리의 `locks` 칸에 싣는다
         (마이그레이션 없음 · 옛 판은 이 칸을 모르고 지나간다 — 되돌려도 읽기가 안 깨진다).
+
+        ⭐ T1275 — 펀드 문이 줄인 비(`risk_cap_k`)도 같은 덩어리의 `risk_cap_k` 칸에 싣는다(있을
+        때만 · 없으면 덩어리 꼴 그대로 · 같은 까닭으로 마이그레이션 없음). 셋업 손절(`setup_stop` ·
+        무리 단위 청산의 무리 위험 재료)도 같다.
     """
-    if item.add_at is None and not item.add_broken and not item.add_sent and not item.locks:
+    if (
+        item.add_at is None
+        and not item.add_broken
+        and not item.add_sent
+        and not item.locks
+        and item.risk_cap_k is None
+        and item.setup_stop is None
+    ):
         return None
 
     def text(value: object) -> str | None:
@@ -123,6 +134,10 @@ def add_to_json(item: TradeRecord) -> JsonDict | None:
             }
             for part in item.locks
         ]
+    if item.risk_cap_k is not None:
+        out["risk_cap_k"] = str(item.risk_cap_k)
+    if item.setup_stop is not None:
+        out["setup_stop"] = str(item.setup_stop)
     return out
 
 
@@ -176,6 +191,10 @@ def add_from_json(data: JsonDict | None) -> dict[str, Any]:
                 )
             )
         out["locks"] = tuple(parts)
+    if data.get("risk_cap_k") is not None:
+        out["risk_cap_k"] = dec("risk_cap_k")
+    if data.get("setup_stop") is not None:
+        out["setup_stop"] = dec("setup_stop")
     return out
 
 

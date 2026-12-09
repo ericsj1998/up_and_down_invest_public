@@ -29,6 +29,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequenc
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, cast
 from uuid import uuid4
@@ -113,6 +114,7 @@ from updown.orchestration.rebalancer.legs import (
     redeclared_legs,
     refresh_legs,
 )
+from updown.orchestration.rebalancer.memory import FundMemory
 from updown.orchestration.rebalancer.rotation import (
     DROP,
     KEEP,
@@ -447,7 +449,15 @@ def _wire_gate(
         #    펀드 재현 도구가 같은 배선을 쓴다).
         # ⭐ 420차 · T387 — 브레이크 원장(자기 매매 실현만 · 뺀 다리 몫 제외)을 열고 그 낙폭을 준다.
         coordinator.isolate(isolated_attributions(legs))
-        wire_legs(coordinator.ports, legs, coordinator.brake_drawdown)
+        # ⭐ T1275 — 문은 조정자의 펀드 기억을 읽고 쓴다(다시 배선돼도 상태를 안 잃는다) · 열린 위험
+        #    합 상한은 지금 총자본을 매번 읽는다(람다).
+        wire_legs(
+            coordinator.ports,
+            legs,
+            coordinator.brake_drawdown,
+            coordinator.memory,
+            lambda: coordinator.engine.balance,
+        )
         return
     if slots <= 0 and halt_after_stops <= 0 and brake is None:
         return
@@ -834,6 +844,54 @@ def note_closed(handle: str) -> str | None:
     return None
 
 
+_MEMORY_DIRTY: set[str] = set()
+"""펀드 기억(T1275)이 바뀌어 파일에 다시 적어야 하는 펀드 id."""
+_MEMORY_TASKS: dict[str, asyncio.Task[None]] = {}
+
+
+def _watch_memory(fund: Fund) -> None:
+    """펀드 기억이 바뀌면 펀드 파일을 다시 적게 한다 (T1275 · 설계 §2-3 · 결정 u-2).
+
+    Args:
+        fund: 막 만든 · 되살린 펀드(`FUNDS` 에 든 뒤).
+
+    Note:
+        신호 사슬은 틱 없이(걸음 안 문에서) 바뀐다 — 틱만 기다리면 그 사이 재기동에 잃는다.
+        걸음 안에서 불리므로 `note_closed` 처럼 표시만 하고 태스크로 넘긴다(펀드 잠금 아래에서
+        적는다 · 전환 · 편집과 겹치지 않게).
+    """
+    fund.coordinator.memory.on_change = partial(_memory_changed, fund.fund_id)
+
+
+def _memory_changed(fund_id: str) -> None:
+    """기억이 바뀌었다는 표시 — 도는 루프가 있으면 태스크로, 없으면(시험 · 도구) 바로 적는다."""
+    _MEMORY_DIRTY.add(fund_id)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        fund = FUNDS.get(fund_id)
+        _MEMORY_DIRTY.discard(fund_id)
+        if fund is not None:
+            _save_fund(fund)
+        return
+    running = _MEMORY_TASKS.get(fund_id)
+    if running is None or running.done():
+        _MEMORY_TASKS[fund_id] = loop.create_task(
+            _save_memory(fund_id), name=f"fund-memory-save-{fund_id}"
+        )
+
+
+async def _save_memory(fund_id: str) -> None:
+    """표시가 있는 동안 펀드 파일을 다시 적는다 — 도는 중에 새 표시가 오면 끝난 뒤 한 번 더."""
+    while fund_id in _MEMORY_DIRTY:
+        _MEMORY_DIRTY.discard(fund_id)
+        async with _fund_lock(fund_id):
+            fund = FUNDS.get(fund_id)
+            if fund is None:
+                return
+            _save_fund(fund)
+
+
 async def _anchor_on_close(fund_id: str) -> None:
     """닫힘 표시가 있는 동안 펀드를 앵커한다 — 도는 중에 새 표시가 오면 끝난 뒤 한 번 더."""
     while fund_id in _ANCHOR_DIRTY:
@@ -984,6 +1042,9 @@ def _fund_data(fund: Fund) -> dict[str, Any]:
             **{sym: list(gone["entry"]) for sym, gone in away.items() if "entry" in gone},
             **{sym: list(v) for sym, v in fund.entry_legs.items()},
         },
+        # ⭐ T1275 — 펀드 기억(신호 사슬 · 떼어진 판의 닫힌 매매). 비어 있으면 키를 안 적는다
+        #    (선언이 없는 펀드의 파일 꼴은 그대로).
+        **fund.coordinator.memory.to_dict(),
     }
 
 
@@ -1531,6 +1592,8 @@ async def _restore_one(data: dict[str, Any]) -> None:
         core_key=restored_brake_key(
             data.get("core_key"), playbook, int(data.get("legs_revision", 0) or 0)
         ),
+        # ⭐ T1275 — 펀드 기억. 옛 파일 · 선언 없는 펀드는 칸이 없어 빈 기억이다.
+        memory=FundMemory.from_dict(data),
     )
     # ⭐ T387 — 다리를 선언에서 다시 읽어 개정 번호가 올랐으면(= 새 매매법) 새 브레이크로 연다.
     #    문을 끼우기 **전에** — 옛 고점으로 줄인 진입이 한 번이라도 나가지 않게.
@@ -1579,6 +1642,7 @@ async def _restore_one(data: dict[str, Any]) -> None:
     if isinstance(raw_anchor, dict):
         fund.anchor = AnchorState.from_dict(cast("dict[str, Any]", raw_anchor))
     FUNDS[fund.fund_id] = fund
+    _watch_memory(fund)
     _log_gate(fund)
 
 
@@ -2179,6 +2243,7 @@ async def _create_fund(
         entry_legs=({s: _legs_of_symbol(legs, s) for s in handles} if universe is not None else {}),
     )
     FUNDS[fund.fund_id] = fund
+    _watch_memory(fund)
     _log_gate(fund)
     if weight_mode == "rank60":
         # 첫 비중부터 랭크로 — 실패하면 입력 비중으로 시작하고 다음 00 UTC 에 다시 시도한다.

@@ -15,12 +15,23 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Protocol
 
+from updown.common.logging.setup import get_logger
+from updown.decision.portfolio_rules import shadow_drawdown, shadow_mult
 from updown.orchestration.rebalancer.engine import RebalanceEngine
+from updown.orchestration.rebalancer.memory import (
+    BrakeShadow,
+    FundMemory,
+    ShadowSource,
+    StopExitSource,
+)
 from updown.portfolio.performance import CashFlow, TwrLedger
+
+_logger = get_logger("rebalancer.coordinator")
 
 
 class SessionPort(Protocol):
@@ -142,6 +153,9 @@ class Coordinator:
     """종목별 **마지막 정산 때의 뺀 다리 누적 실현** — `marks` 와 같은 규칙(없으면 첫 틱 증분 0)."""
     leg_pending: Decimal = Decimal(0)
     """정리된 세션이 남긴 뺀 다리의 미정산 증분."""
+    memory: FundMemory = field(default_factory=FundMemory)
+    """**펀드 기억**(T1275) — 판들을 건너 원장으로 다시 못 짓는 상태(신호 사슬 · 떼어진 판의 닫힌
+    매매). 문은 다시 배선될 때 새로 만들어지므로 여기 둔다. 비어 있으면 펀드 파일에 안 적힌다."""
 
     def isolate(self, excluded: frozenset[str]) -> None:
         """브레이크에서 뺄 다리를 정한다 — 처음이면 브레이크 원장을 펀드 원장에서 복제해 연다.
@@ -189,11 +203,141 @@ class Coordinator:
                 now = self._isolated_realized(port)
                 if now is not None:
                     self.leg_marks[sym] = now
+        if self.memory.shadow_mode is not None:
+            # T1275 C — 브레이크를 다시 열면 그림자도 같은 자리(m = 1 · 새 고점)에서 다시 연다.
+            self.memory.brake_shadow = self._opened_shadow("reset_brake")
 
     def brake_drawdown(self) -> Decimal:
-        """브레이크가 볼 낙폭(0~1) — 브레이크 원장이 있으면 그것, 없으면 펀드 원장."""
+        """브레이크가 볼 낙폭(0~1) — 브레이크 원장이 있으면 그것, 없으면 펀드 원장.
+
+        Note:
+            ⭐ T1275 C — 그림자 꼴 `both` 가 선언돼 있고 그림자 장부가 열려 있으면 **그림자 낙폭**
+            (`m x 원장 지수` 의 고점 대비)을 준다 — 모든 다리의 브레이크가 이 함수를 본다. 선언이
+            없거나 `log` 면 지금과 한 글자도 같은 값이다.
+        """
         ledger = self.core if self.core is not None else self.engine.ledger
+        shadow = self.memory.brake_shadow
+        if self.core is not None and self.memory.shadow_mode == "both" and shadow is not None:
+            return shadow_drawdown(shadow.mult, self.core.twr_index, shadow.peak)
         return ledger.drawdown_pct / Decimal(100)
+
+    def brake_shadow_view(self) -> dict[str, str] | None:
+        """그림자 장부 한눈(관측 · 화면 · 재현 리포트) — 그림자가 없으면 None.
+
+        Returns:
+            `{mode, mult, dd_act, dd_shadow, peak, index}` — 실제 낙폭 · 그림자 낙폭(0 ~ 1)을 같이.
+        """
+        shadow = self.memory.brake_shadow
+        core = self.core
+        if shadow is None or core is None or self.memory.shadow_mode is None:
+            return None
+        return {
+            "mode": self.memory.shadow_mode,
+            "mult": str(shadow.mult),
+            "dd_act": str(core.drawdown_pct / Decimal(100)),
+            "dd_shadow": str(shadow_drawdown(shadow.mult, core.twr_index, shadow.peak)),
+            "peak": str(shadow.peak),
+            "index": str(core.twr_index),
+        }
+
+    def _opened_shadow(self, why: str) -> BrakeShadow:
+        """그림자 장부를 m = 1 · 고점 = 지금 브레이크 원장 고점으로 연다 (T1275 C · 결정 C-3).
+
+        Args:
+            why: 연 까닭(`missing` = 펀드 파일에 없음 · 처음 켬 · 옛 파일 / `reset_brake`).
+
+        Returns:
+            새 장부 — 지금까지 닫힌 줄인 매매는 **이미 적은 것**으로 둔다(과거를 다시 세지 않는다 ·
+            정산 mark 의 "첫 틱 증분 0" 과 같은 규칙).
+
+        Note:
+            m = 1 이면 그림자 낙폭 = 실제 낙폭이라 여는 순간 브레이크가 안 바뀐다. 경고를 남긴다 —
+            저장된 그림자를 잃었으면 그 차이(줄인 매매의 1/k 몫)를 다시 못 짓는다.
+        """
+        core = self.core
+        shadow = BrakeShadow(peak=core.twr_peak if core is not None else Decimal(1))
+        for port in self.ports.values():
+            for trade_id, extra in self._shadow_extras(port):
+                if extra is not None:
+                    shadow.applied[trade_id] = extra
+        with contextlib.suppress(Exception):
+            _logger.warning(
+                "fund_brake_shadow_reset",
+                payload={
+                    "why": why,
+                    "mode": self.memory.shadow_mode,
+                    "peak": str(shadow.peak),
+                    "applied": len(shadow.applied),
+                    "note": "그림자 배수 1 · 지금 브레이크 원장 고점으로 다시 열었다",
+                },
+            )
+        return shadow
+
+    def _shadow_extras(self, port: SessionPort) -> list[tuple[str, Decimal | None]]:
+        """그 판의 닫힌 줄인 매매 덧 몫 — 못 주는 포트(엔진 다리 등) · 못 믿는 원장은 빈 목록."""
+        if not isinstance(port, ShadowSource):
+            return []
+        got = port.shadow_extras_of(self.excluded)
+        if got is None:
+            # 원장이 거래소와 갈렸다 — 이번 틱엔 안 적고 다음에 차이만 적는다(매매 id 로 잇는다).
+            with contextlib.suppress(Exception):
+                _logger.warning("fund_brake_shadow_untrusted", payload={"symbol": port.symbol})
+            return []
+        return got
+
+    def _shadow_delta(self, port: SessionPort, shadow: BrakeShadow) -> Decimal:
+        """그 판에서 지난 적은 뒤 바뀐 덧 몫(새로 닫힌 줄인 매매 + 고쳐진 손익의 차이)."""
+        delta = Decimal(0)
+        for trade_id, extra in self._shadow_extras(port):
+            if extra is None:
+                with contextlib.suppress(Exception):
+                    _logger.warning(
+                        "fund_brake_shadow_unpriced",
+                        payload={"symbol": port.symbol, "trade_id": trade_id},
+                    )
+                continue
+            before = shadow.applied.get(trade_id, Decimal(0))
+            if extra != before:
+                delta += extra - before
+                shadow.applied[trade_id] = extra
+        return delta
+
+    def _step_shadow(self, core_after: Decimal) -> None:
+        """틱마다 그림자 배수 · 고점을 고친다 (T1275 C · 결정 C-2 — 한 틱에 닫힌 것은 한 번에 곱).
+
+        Args:
+            core_after: 이번 틱 브레이크 원장 잔고(입출금 직전 · `core.step` 에 넣은 값).
+        """
+        mode = self.memory.shadow_mode
+        core = self.core
+        if mode is None or core is None:
+            return
+        shadow = self.memory.brake_shadow
+        if shadow is None:
+            shadow = self.memory.brake_shadow = self._opened_shadow("missing")
+        extra = shadow.pending
+        shadow.pending = Decimal(0)
+        for port in self.ports.values():
+            extra += self._shadow_delta(port, shadow)
+        before = shadow.mult
+        if extra != 0:
+            shadow.mult = shadow_mult(shadow.mult, core_after, extra)
+        shadow.peak = max(shadow.peak, shadow.mult * core.twr_index)
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "fund_brake_shadow",
+                payload={
+                    "mode": mode,
+                    "mult": str(shadow.mult),
+                    "mult_before": str(before),
+                    "extra": str(extra),
+                    "core": str(core_after),
+                    "index": str(core.twr_index),
+                    "peak_shadow": str(shadow.peak),
+                    "dd_act": str(core.drawdown_pct / Decimal(100)),
+                    "dd_shadow": str(shadow_drawdown(shadow.mult, core.twr_index, shadow.peak)),
+                },
+            )
 
     def _isolated_realized(self, port: SessionPort) -> Decimal | None:
         read = getattr(port, "realized_of", None)
@@ -214,7 +358,17 @@ class Coordinator:
             🔴 `ports.pop` 으로만 떼면 마지막 정산 이후 그 세션이 실현한 손익(바스켓 편집의
             강제 청산
             포함)이 총자본에서 사라진다 — 그 돈은 실재한다.
+
+            ⭐ T1275 — 다른 다리가 지켜보는 다리(`memory.watch`)의 닫힌 매매도 떼기 **전에** 펀드
+            기억으로 옮긴다. 떼어지면 그 원장이 포트에서 사라져 문이 못 센다.
         """
+        current = self.ports.get(symbol)
+        if current is not None:
+            self._keep_released(symbol, current)
+            shadow = self.memory.brake_shadow
+            if self.memory.shadow_mode is not None and shadow is not None:
+                # T1275 C — 떼어질 판의 안 적은 덧 몫도 다음 틱이 흡수한다(`pending` 과 같은 까닭).
+                shadow.pending += self._shadow_delta(current, shadow)
         port = self.ports.pop(symbol, None)
         mark = self.marks.pop(symbol, None)
         if port is not None and mark is not None:
@@ -225,6 +379,25 @@ class Coordinator:
             if now is not None:
                 self.leg_pending += now - leg_mark
         return port
+
+    def _keep_released(self, symbol: str, port: SessionPort) -> None:
+        """떼어질 판에서 지켜보는 다리의 닫힌 매매를 펀드 기억으로 옮긴다 (T1275 · 설계 A-4).
+
+        Note:
+            닫힌 매매를 못 주는 포트(엔진 다리 · 시험 포트)는 그 다리의 매매가 애초에 없다 —
+            지켜보는 다리가 있는데도 못 주면 경고만 남긴다(떼기 = 청산 · 정리 길이라 막지 않는다).
+        """
+        watch = self.memory.watch
+        if not watch:
+            return
+        if not isinstance(port, StopExitSource):
+            _logger.warning(
+                "fund_memory_release_unread",
+                payload={"symbol": symbol, "legs": sorted(watch)},
+            )
+            return
+        for leg, hours in sorted(watch.items()):
+            self.memory.keep_released(leg, port.stop_exits_of(leg), hours)
 
     def tick(self, flow: CashFlow | None = None, *, anchor: Decimal | None = None) -> TickReport:
         """한 주기 — 세션들의 실현 손익 증분을 모아 총자본을 갱신하고 예산을 다시 나눠 준다.
@@ -275,7 +448,10 @@ class Coordinator:
             # 🔴 T387 — 이 펀드 세션들의 실현 증분(`pnl`)에서 뺀 다리 몫만 빼고 적는다. 앵커 교정 몫
             #    (앵커값 - 장부 · 같은 계좌의 수동 매매 · 장부에 없는 차이)은 펀드 원장(잔고)에만
             #    들어가고 브레이크 원장엔 안 들어간다. 앵커가 없는 걷기(펀드 재현)는 전과 같다.
-            self.core.step(self.core.equity + pnl - leg_pnl, flow)
+            core_after = self.core.equity + pnl - leg_pnl
+            self.core.step(core_after, flow)
+            # ⭐ T1275 C — 그림자 브레이크(선언이 있을 때만 · 없으면 아무것도 안 한다).
+            self._step_shadow(core_after)
         for sym, budget in budgets.items():
             port = self.ports.get(sym)
             if port is not None:

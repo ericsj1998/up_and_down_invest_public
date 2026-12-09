@@ -5602,6 +5602,7 @@ class LiveRunner:
                 await self._retry_stale_share_exits()
                 await self._retry_deferred_adds()
                 await self._retry_deferred_locks()
+                await self._retry_cluster_exits()
                 await self._watch_exits_once()
                 rounds += 1
                 if rounds % 12 == 0 and not self._stepping.locked():
@@ -11402,6 +11403,51 @@ class LiveRunner:
             await self._guard_stop()
             await self._ensure_share_targets()
             await self._persist()
+
+    async def _retry_cluster_exits(self) -> None:
+        """무리 답을 몰라 미룬 보유를 **걸음을 기다리지 않고** 다시 묻는다 (T1275 D · 감시 루프).
+
+        Note:
+            판마다 따로 걷기 때문에, 정시 걸음에서 다른 구성원 판이 그 봉을 아직 못 받았으면
+            무리 답이 모름이다(세션이 `cluster_waiting` 에 남긴다). 여기서 몇 초마다 다시 묻고,
+            걸렸으면 원장이 신호 청산으로 닫은 몫을 거래소에서도 바로 닫는다(`_apply_exit`).
+            무리 단위 청산은 **위험을 줄이는 행동**이다(#8-1) — 저장 · 로그가 실패해도 청산
+            주문은 먼저 나간다. 걸음이 도는 중이면 다음 틱에(걸음이 같은 점검을 다시 묻는다).
+            미룬 것이 없으면 아무것도 안 한다.
+
+            🔴 닫힌 몫은 세션이 돌려준 값이 아니라 **원장**으로 가린다 — 세션이 원장을 닫은 뒤
+            저널 적재에서 던져도 그 몫은 거래소에서 닫고, 오류는 끝에 다시 던진다(감시 루프가
+            `live_exit_watch_failed` 로 남긴다 · #8-1 · T1275 호출 5 시험이 찾음).
+        """
+        if self._session.cluster_waiting is None or self._stepping.locked():
+            return
+        async with self._stepping:
+            shares = [r for r in self._session.ledger.records if r.outcome is Outcome.OPEN]
+            fault: Exception | None = None
+            try:
+                self._session.cluster_recheck()
+            except Exception as exc:
+                fault = exc
+            closed = [
+                share.trade_id
+                for share in shares
+                if (now := self._session.ledger.find(share.trade_id)) is not None
+                and now.outcome is not Outcome.OPEN
+            ]
+            if closed:
+                self._exit_failed = None
+                await self._apply_exit(shares[0], shares=shares)
+                with contextlib.suppress(Exception):
+                    self._log.info(
+                        "live_cluster_exit_retry",
+                        payload={"closed": closed, "note": "무리 답이 늦게 섰다"},
+                    )
+                await self._guard_stop()
+                await self._ensure_share_targets()
+                await self._persist_funnel()
+                await self._persist()
+            if fault is not None:
+                raise fault
 
     def _hour_rules(self) -> tuple[int | None, int | None]:
         """봉 사이 정시 시계가 볼 간격(초) — (확정 점검 · 개장 점검 봉). 선언 없으면 None."""

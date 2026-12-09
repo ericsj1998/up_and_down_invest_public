@@ -277,6 +277,15 @@ class ReplayResult:
     equity: list[tuple[datetime, Decimal]] = field(default_factory=list[tuple[datetime, Decimal]])
     events: list[ReplayEvent] = field(default_factory=list[ReplayEvent])
     mtm: list[tuple[datetime, Decimal]] = field(default_factory=list[tuple[datetime, Decimal]])
+    shadow: list[tuple[datetime, dict[str, str]]] = field(
+        default_factory=list[tuple[datetime, dict[str, str]]]
+    )
+    """`(UTC 자정, 그림자 장부 한눈)` — 그림자 브레이크를 선언했을 때만 찬다(T1275 C · 관측 ·
+    날마다 실제 낙폭 · 그림자 낙폭 · 배수 · 연구 `xobs.r1x.bs` 의 날 칸과 같은 재료)."""
+    cluster: dict[str, object] | None = None
+    """무리 단위 청산 관측(T1275 D · 선언했을 때만) — `counts`(무리 · 점검 · 모름 · 걸림 · 되살림) ·
+    `hits`(걸린 무리마다 걸린 시간 · 크기 · 값 ÷ 위험 · 점검 종가) · `fills`(닫힌 구성원의 청산가
+    대 점검 종가 — 측정 엔진이 닫은 값과의 차)."""
 
 
 def assemble(
@@ -311,7 +320,13 @@ def assemble(
     # ⭐ 420차 — 실계좌 `_wire_gate` 와 같다: 브레이크에서 뺀 다리가 있으면
     #    본 다리 원장 낙폭을 준다.
     coordinator.isolate(isolated_attributions(legs))
-    wire_legs(coordinator.ports, legs, coordinator.brake_drawdown)
+    wire_legs(
+        coordinator.ports,
+        legs,
+        coordinator.brake_drawdown,
+        coordinator.memory,
+        lambda: coordinator.engine.balance,
+    )
     coordinator.tick()
     for b in boards:
         b.session.fund_ready = True
@@ -748,6 +763,14 @@ class FundReplay:
                 self._inject_venue(board, t)
                 board.session.step()
                 self._after_step(board, t)
+            # T1275 D — 같은 시각 판들이 다 걸은 뒤, 무리 답을 몰라(형제 판의 그 봉이 아직
+            #    없었다) 미룬 판을 한 번 쓸어 다시 묻는다 — 걸렸으면 그 걸음 종가로 닫힌다(러너의
+            #    다시 묻기와 같은 일). 책이 없으면 `cluster_waiting` 이 늘 None 이라 아무 일도 없다.
+            for board in due:
+                if getattr(board.session, "cluster_waiting", None) is None:
+                    continue
+                if board.session.cluster_recheck():
+                    self._after_step(board, t)
             if self._live_walk and on_hour:
                 # T1060 — 실계좌 걸음 꼴: 판 축(4H) 사이 정시엔 러너의 봉 사이 시계와 같은 점검만
                 for board in self.boards:
@@ -761,7 +784,49 @@ class FundReplay:
                 balance = self.coordinator.engine.balance
                 self.result.equity.append((t, balance))
                 self.result.mtm.append((t, balance + self.open_value()))
+                view = self.coordinator.brake_shadow_view()
+                if view is not None:  # T1275 C — 선언이 없으면 아무것도 안 쌓는다
+                    self.result.shadow.append((t, view))
+        self._note_clusters()
         return self.result
+
+    def _note_clusters(self) -> None:
+        """무리 단위 청산이 만든 값을 결과에 싣는다 (T1275 D · 관측 규약) — 책이 없으면 그대로.
+
+        걸린 무리마다 그 점검 봉 종가(측정 엔진이 닫은 값)와 구성원 기록의 실제 청산가 · 청산 시각 ·
+        `note` 를 나란히 둔다 — 재현 리포트가 "닫힌 값 ÷ 점검 종가" 를 세는 재료다.
+        """
+        state = self.coordinator.memory.cluster
+        if not state.counts and not any(
+            getattr(b.session, "fund_exits", None) is not None for b in self.boards
+        ):
+            return
+        records = {r.trade_id: r for b in self.boards for r in b.session.ledger.records}
+        fills: list[dict[str, object]] = []
+        for row in state.hits:
+            closes = cast("dict[str, str]", row.get("closes", {}))
+            for tid, close_t in closes.items():
+                rec = records.get(tid)
+                fills.append(
+                    {
+                        "trade_id": tid,
+                        "bar": row["bar"],
+                        "at": row["at"],
+                        "close_at_check": close_t,
+                        "exit_price": None
+                        if rec is None or rec.exit_price is None
+                        else str(rec.exit_price),
+                        "closed_at": None
+                        if rec is None or rec.closed_at is None
+                        else rec.closed_at.isoformat(),
+                        "note": None if rec is None else rec.note,
+                    }
+                )
+        self.result.cluster = {
+            "counts": dict(state.counts),
+            "hits": list(state.hits),
+            "fills": fills,
+        }
 
     def _rank_due(self, due: list[ReplayBoard], t: datetime) -> list[ReplayBoard]:
         """같은 신호 봉 진입 차례(`same_bar_rank` · T1162 ⑥)를 선언한 판만 그 차례로 다시 편다.

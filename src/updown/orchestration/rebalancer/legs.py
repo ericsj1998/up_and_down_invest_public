@@ -13,20 +13,27 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Any, cast
 
 from updown.analysis.playbook.types import (
     BrakeRelease,
     BreadthCap,
+    ClusterExit,
     ClusterRiskCap,
     DrawdownBrake,
     EntryLimit,
     EntryRiskGuard,
+    EpisodeCap,
+    OpenRiskCap,
+    PeerStopRest,
     Playbook,
 )
+from updown.common.domain.instrument import Timeframe
 from updown.decision.portfolio_rules import drawdown_scale
 from updown.orchestration.rebalancer.gate import LegGate, LegPorts, SlotGate
+from updown.orchestration.rebalancer.memory import FundMemory
 
 
 class LegError(ValueError):
@@ -63,6 +70,12 @@ class FundLeg:
         cluster_risk: 같은 때 든 진입들의 손절 기준 위험 합 상한(T1004). None = 없음.
         engine: 이 다리를 돌리는 외부 엔진 이름(`orchestration.leg_engines`). None = 세션 다리.
         engine_settings: 그 엔진에 넘길 선언 값(`Playbook.engine_settings`). None = 빈 값.
+        episode_cap: 사건 첫 신호 뒤 오래된 신호로는 안 든다(T1275). None = 없음.
+        peer_stop_rest: 지켜보는 다리(귀속 키)들의 손절 몰림 뒤 쉼(T1275). None = 없음.
+        open_risk: 이 다리의 열린 위험 합 상한(T1275 · 안의 `shadow_brake` 는 펀드 브레이크 장부).
+            None = 없음.
+        cluster_exit: 같은 결정 봉에 든 이 다리 매매들의 무리 단위 청산(T1275 · 펀드 책이 판정).
+            None = 없음.
     """
 
     playbook: str
@@ -87,6 +100,10 @@ class FundLeg:
     cluster_risk: ClusterRiskCap | None = None
     engine: str | None = None
     engine_settings: Mapping[str, Any] | None = None
+    episode_cap: EpisodeCap | None = None
+    peer_stop_rest: PeerStopRest | None = None
+    open_risk: OpenRiskCap | None = None
+    cluster_exit: ClusterExit | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """저장용 딕셔너리 — 돌던 펀드의 다리는 선언이 바뀌어도 안 바뀐다(저장본이 이긴다)."""
@@ -175,6 +192,56 @@ class FundLeg:
                     }
                 }
             ),
+            # T1275 — 선언이 있을 때만 적는다(없는 다리의 저장본 꼴은 그대로).
+            **(
+                {}
+                if self.episode_cap is None
+                else {
+                    "episode_cap": {
+                        "gap_hours": self.episode_cap.gap_hours,
+                        "max_hours": self.episode_cap.max_hours,
+                    }
+                }
+            ),
+            **(
+                {}
+                if self.peer_stop_rest is None
+                else {
+                    "rest_after_peer_stops": {
+                        "legs": list(self.peer_stop_rest.legs),
+                        "hours": self.peer_stop_rest.hours,
+                        "min_stops": self.peer_stop_rest.min_stops,
+                        "stop_frac": str(self.peer_stop_rest.stop_frac),
+                    }
+                }
+            ),
+            **(
+                {}
+                if self.open_risk is None
+                else {
+                    "open_risk_cap": {
+                        "cap_pct": str(self.open_risk.cap_pct),
+                        # 그림자 꼴은 선언이 있을 때만(없으면 그림자 없음 · 키 없음)
+                        **(
+                            {}
+                            if self.open_risk.shadow_brake is None
+                            else {"shadow_brake": self.open_risk.shadow_brake}
+                        ),
+                    }
+                }
+            ),
+            **(
+                {}
+                if self.cluster_exit is None
+                else {
+                    "cluster_exit": {
+                        "min_members": self.cluster_exit.min_members,
+                        "loss_frac": str(self.cluster_exit.loss_frac),
+                        "timeframe": self.cluster_exit.timeframe.value,
+                        "check_bars": self.cluster_exit.check_bars,
+                    }
+                }
+            ),
         }
 
     @classmethod
@@ -248,6 +315,40 @@ class FundLeg:
             breadth = BreadthCap(
                 min=int(body["min"]), cap=Decimal(str(body["cap"])), bars=int(body.get("bars", 3))
             )
+        raw_episode = data.get("episode_cap")  # T1275 앞 저장본엔 없다 — 없으면 끔
+        episode = None
+        if isinstance(raw_episode, Mapping):
+            body = cast("Mapping[str, Any]", raw_episode)
+            episode = EpisodeCap(gap_hours=body["gap_hours"], max_hours=body["max_hours"])
+        raw_rest = data.get("rest_after_peer_stops")  # T1275 앞 저장본엔 없다 — 없으면 끔
+        rest = None
+        if isinstance(raw_rest, Mapping):
+            body = cast("Mapping[str, Any]", raw_rest)
+            rest = PeerStopRest(
+                legs=tuple(str(item) for item in cast("Sequence[object]", body["legs"])),
+                hours=body["hours"],
+                min_stops=body["min_stops"],
+                stop_frac=Decimal(str(body["stop_frac"])),
+            )
+        raw_open = data.get("open_risk_cap")  # T1275 앞 저장본엔 없다 — 없으면 끔
+        open_risk = None
+        if isinstance(raw_open, Mapping):
+            body = cast("Mapping[str, Any]", raw_open)
+            mode = body.get("shadow_brake")
+            open_risk = OpenRiskCap(
+                cap_pct=Decimal(str(body["cap_pct"])),
+                shadow_brake=None if mode is None else str(mode),
+            )
+        raw_cx = data.get("cluster_exit")  # T1275 앞 저장본엔 없다 — 없으면 끔
+        cluster_exit = None
+        if isinstance(raw_cx, Mapping):
+            body = cast("Mapping[str, Any]", raw_cx)
+            cluster_exit = ClusterExit(
+                min_members=body["min_members"],
+                loss_frac=Decimal(str(body["loss_frac"])),
+                timeframe=Timeframe(str(body["timeframe"])),
+                check_bars=body["check_bars"],
+            )
         return cls(
             playbook=str(data["playbook"]),
             attribution=str(data["attribution"]),
@@ -277,6 +378,10 @@ class FundLeg:
                 if isinstance(data.get("engine_settings"), Mapping)
                 else None
             ),
+            episode_cap=episode,
+            peer_stop_rest=rest,
+            open_risk=open_risk,
+            cluster_exit=cluster_exit,
         )
 
 
@@ -445,6 +550,27 @@ def _leg_of(
         # T1045 — 양보 받는 다리를 오타로 적으면 양보가 조용히 안 돈다(규칙 #8).
         if target not in wrapper.bundle or target == name:
             raise LegError(f"{name}.yield_to {target!r} — 같은 묶음의 다른 구성원이 아니다")
+    rest: PeerStopRest | None = None
+    if book.rest_after_peer_stops is not None:
+        # T1275 — 지켜볼 다리를 오타로 적으면 쉼이 조용히 덜 돈다(규칙 #8) — 귀속 키로 바꾼다.
+        spec = book.rest_after_peer_stops
+        watched: list[str] = []
+        for peer_name in spec.legs:
+            peer_book = by_id.get(peer_name)
+            if peer_book is None or peer_name not in wrapper.bundle or peer_name == name:
+                raise LegError(
+                    f"{name}.rest_after_peer_stops.legs {peer_name!r} — "
+                    "같은 묶음의 다른 구성원이 아니다"
+                )
+            watched.append(peer_book.attribution)
+        rest = replace(spec, legs=tuple(watched))
+    cx = book.cluster_exit
+    if cx is not None and cx.timeframe is not book.timeframe:
+        # T1275 — 결정 봉을 묶는 축이 진입 축과 다르면 무리가 조용히 틀리게 묶인다(규칙 #8).
+        raise LegError(
+            f"{name}.cluster_exit.timeframe {cx.timeframe.value} — 진입 축"
+            f" {book.timeframe.value} 와 같아야 한다(결정 봉을 그 축으로 묶는다)"
+        )
     return FundLeg(
         playbook=book.playbook_id,
         attribution=book.attribution,
@@ -468,6 +594,10 @@ def _leg_of(
         cluster_risk=book.cluster_risk_cap,
         engine=book.engine,
         engine_settings=(None if book.engine_settings is None else dict(book.engine_settings)),
+        episode_cap=book.episode_cap,
+        peer_stop_rest=rest,
+        open_risk=book.open_risk_cap,
+        cluster_exit=cx,
     )
 
 
@@ -566,6 +696,9 @@ def leg_gate(
     ports: Mapping[str, object],
     legs: Sequence[FundLeg],
     drawdown: Callable[[], Decimal],
+    memory: FundMemory | None = None,
+    capital: Callable[[], Decimal] | None = None,
+    closing: Callable[[datetime], frozenset[str]] | None = None,
 ) -> LegGate:
     """다리마다 문을 세워 하나로 묶는다.
 
@@ -574,6 +707,12 @@ def leg_gate(
         legs: 펀드의 다리들.
         drawdown: 펀드의 고점 대비 낙폭(0~1) — 브레이크나 낙폭 끄기(`halt_dd_at`)를
             선언한 다리만 쓴다.
+        memory: 조정자의 펀드 기억(T1275) — 판을 건너 상태를 드는 선언(사건 상한 · 짝 다리 손절
+            몰림)만 쓴다. 그 선언이 있는데 없으면 문을 만들 때 멈춘다.
+        capital: 지금 펀드 총자본을 주는 함수(T1275) — 열린 위험 합 상한을 선언한 다리만 쓴다(매번
+            읽는다 · 값을 복사하면 첫 값에 얼어붙는다). 그 선언이 있는데 없으면 문을 만들 때 멈춘다.
+        closing: 걸린 무리의 구성원 매매 id 를 주는 함수(T1275 D · 무리 단위 청산 책) — 열린 위험
+            합 상한을 선언한 다리의 문이 그 매매를 열린 위험에서 뺀다(결정 B-5). None = 뺄 것 없음.
 
     Returns:
         다리별 문.
@@ -632,8 +771,50 @@ def leg_gate(
             boost_mult=boost_mult,
             risk_guard=leg.risk_guard,
             cluster_risk=leg.cluster_risk,
+            memory=memory,
+            leg_key=leg.attribution,
+            episode_cap=leg.episode_cap,
+            peer_stop_rest=leg.peer_stop_rest,
+            peer_stop_ports=(
+                ()
+                if leg.peer_stop_rest is None
+                else tuple(
+                    # 범위는 폭에만 쓰인다 — 닫힌 기록은 범위와 무관하게 그 다리 기록을 센다.
+                    LegPorts(
+                        ports,
+                        attr,
+                        frozenset()
+                        if by_attr.get(attr) is None
+                        else frozenset(by_attr[attr].symbols),
+                    )
+                    for attr in leg.peer_stop_rest.legs
+                )
+            ),
+            open_risk=leg.open_risk,
+            capital=None if leg.open_risk is None else capital,
+            # T1275 B-5 — 같은 때 무리 청산이 닫는 구성원은 열린 위험 합에서 뺀다.
+            open_risk_skip=None if leg.open_risk is None else closing,
         )
     return LegGate(gates)
+
+
+def watched_hours(legs: Sequence[FundLeg]) -> dict[str, int]:
+    """다른 다리가 손절 몰림으로 지켜보는 다리 → 가장 긴 창(시간) (T1275 · 펀드 기억 `watch`).
+
+    Args:
+        legs: 펀드의 다리들.
+
+    Returns:
+        `{지켜보는 다리 귀속 키: 창 시간}`. 쉼 선언이 없으면 빈 딕셔너리(떼어진 판을 안 옮긴다).
+    """
+    out: dict[str, int] = {}
+    for leg in legs:
+        rule = leg.peer_stop_rest
+        if rule is None:
+            continue
+        for attr in rule.legs:
+            out[attr] = max(out.get(attr, 0), rule.hours)
+    return out
 
 
 def brake_view(

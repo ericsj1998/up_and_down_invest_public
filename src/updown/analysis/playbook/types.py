@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, cast
 
 from updown.analysis.indicators.atr import atr
 from updown.common.domain.candle import Candle
@@ -1782,6 +1782,199 @@ class AtrTrailExit:
 
 
 @dataclass(frozen=True, slots=True)
+class BandExitAfterR:
+    """R 배 뒤 띠 위치 청산 선언 (T1275).
+
+    보유 중 진입 뒤 **닫힌** `timeframe` 봉마다 한 번 본다. 그 봉 종가로 잰 이익이 처음 손절
+    거리의 `r` 배 이상이고 그 봉의 볼린저 %B(`period` 봉 · 편차 x `mult` · 모집단 편차)가
+    `pct_b` 이상이면(숏은 1 - %B) 전량 나간다. 판정은 결정 층 `band_exit_check` 가 한다.
+
+    Attributes:
+        r: 이익 문턱 — 처음 손절 거리의 배수.
+        timeframe: 재는 축(그 축의 닫힌 봉으로 이익 · %B 를 잰다).
+        period: %B 의 이동평균 · 편차 봉 수.
+        mult: %B 띠의 편차 배수.
+        pct_b: %B 문턱(방향에 맞춘 값).
+
+    Raises:
+        ValueError: 값이 범위 밖이거나 모양이 틀린 경우 — 조용히 끄지 않는다(절대 규칙 #8).
+
+    Note:
+        `timeframe` 은 글로 들어와도 `Timeframe` 으로 바꾼다 — 펀드 재현의 `--set` 이 YAML 사전으로
+        선언 형을 바로 지을 때도 파서가 지은 것과 같은 값이 되게.
+    """
+
+    r: Decimal
+    timeframe: Timeframe
+    period: int
+    mult: Decimal
+    pct_b: Decimal
+
+    def __post_init__(self) -> None:
+        """값이 청산 규칙으로서 말이 되는지."""
+        object.__setattr__(self, "timeframe", Timeframe(self.timeframe))
+        if type(self.period) is not int or self.period < 2:  # 참 · 거짓 · 글은 정수가 아니다
+            raise ValueError(f"%B 봉 수는 2 이상의 정수: {self.period!r}")
+        for name in ("r", "mult", "pct_b"):
+            value = getattr(self, name)
+            if not isinstance(value, Decimal) or not value.is_finite() or value <= 0:
+                raise ValueError(f"{name} 는 0 보다 큰 수: {value!r}")
+
+
+def _whole_hours(name: str, value: object) -> None:
+    """선언 시간 · 수 칸 — 1 이상의 정수만(참 · 거짓 · 글은 정수가 아니다 · 규칙 #8)."""
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{name} 는 1 이상의 정수: {value!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeCap:
+    """사건 안 늦은 진입 끊기 선언 — 신호 사슬의 첫 신호 뒤 오래된 신호로는 안 든다 (T1275).
+
+    그 다리의 신호를 시각 차례로 잇는다(펀드 전체 · 종목 섞어서). 앞 신호와 `gap_hours` 시간
+    안이면 같은 사건, 넘으면 새 사건이다. 사건 첫 신호 뒤 `max_hours` 시간을 넘은 신호는 안 든다.
+    사슬은 든 매매가 아니라 **신호**로 잇는다(이 규칙에 쉰 신호 · 뒤 문에 막힌 신호도 잇는다) —
+    판정은 결정 층 `episode_verdict`, 사슬은 펀드 기억이 든다.
+
+    Attributes:
+        gap_hours: 같은 사건으로 잇는 신호 간격 상한(시간 · 넘으면 새 사건).
+        max_hours: 사건 첫 신호 뒤 들 수 있는 시간(넘으면 안 든다).
+
+    Raises:
+        ValueError: 값이 1 이상의 정수가 아닌 경우 — 조용히 끄지 않는다(절대 규칙 #8).
+    """
+
+    gap_hours: int
+    max_hours: int
+
+    def __post_init__(self) -> None:
+        """값이 시간 문턱으로서 말이 되는지."""
+        _whole_hours("gap_hours", self.gap_hours)
+        _whole_hours("max_hours", self.max_hours)
+
+
+@dataclass(frozen=True, slots=True)
+class PeerStopRest:
+    """짝 다리 손절 몰림 뒤 쉼 선언 — 지켜보는 다리들이 최근 손절을 몰아 냈으면 안 든다 (T1275).
+
+    진입 시각 앞 `hours` 시간 창(창 시작 포함 · 진입 시각 제외)에 닫힌 지켜보는 다리 매매 가운데
+    **손절**이 `min_stops` 건 이상이면 그 진입을 쉰다. 손절은 원장 결과가 아니라 손익 어림이다 —
+    순 손익 % 가 `-stop_frac x 처음 손절 거리 %` 이하. 판정은 결정 층 `peer_stops_in_window`.
+
+    Attributes:
+        legs: 지켜보는 다리 — 선언은 매매법 id(같은 묶음의 다른 구성원) · 펀드 다리는 귀속 키.
+        hours: 창 길이(시간).
+        min_stops: 쉬는 손절 수 문턱(이상이면 쉰다).
+        stop_frac: 손절 어림의 배수(0 초과 1 이하).
+
+    Raises:
+        ValueError: 값이 범위 밖이거나 모양이 틀린 경우.
+
+    Note:
+        `legs` 는 목록으로 들어와도 튜플로 바꾼다 — 펀드 재현의 `--set` 이 YAML 사전으로 선언 형을
+        바로 지을 때도 파서가 지은 것과 같은 값이 되게(`BandExitAfterR.timeframe` 과 같은 까닭).
+    """
+
+    legs: tuple[str, ...]
+    hours: int
+    min_stops: int
+    stop_frac: Decimal
+
+    def __post_init__(self) -> None:
+        """값이 쉼 규칙으로서 말이 되는지."""
+        raw = cast("object", self.legs)
+        if isinstance(raw, str) or not isinstance(raw, (list, tuple)):
+            raise ValueError(f"legs 는 다리 id 목록: {raw!r}")
+        legs = tuple(cast("list[object] | tuple[object, ...]", raw))
+        if not legs or any(not isinstance(leg, str) or not leg for leg in legs):
+            raise ValueError(f"legs 가 비었거나 id 가 아니다: {legs!r}")
+        if len(set(legs)) != len(legs):
+            raise ValueError(f"legs 에 겹친 다리: {legs!r}")
+        object.__setattr__(self, "legs", cast("tuple[str, ...]", legs))
+        _whole_hours("hours", self.hours)
+        _whole_hours("min_stops", self.min_stops)
+        frac = cast("object", self.stop_frac)
+        if not isinstance(frac, Decimal) or not frac.is_finite() or not 0 < frac <= 1:
+            raise ValueError(f"stop_frac 는 0 초과 1 이하의 수: {frac!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class ClusterExit:
+    """무리 단위 청산 선언 — 같은 결정 봉에 든 이 다리 매매들을 한 무리로 보고 함께 닫는다 (T1275).
+
+    같은 결정 봉(진입 축 봉)에 실제로 든 이 다리 매매가 `min_members` 건 이상이면 한 무리다.
+    결정 봉 마감 뒤 `timeframe` 봉 끝마다(`check_bars` 번) 무리 값(열린 매매 평가 몫 + 닫힌
+    매매 확정 몫 · 진입 때 총자본 대비)을 보고, 무리 위험(든 크기 ÷ 자리 x 셋업 손절 거리)의
+    `-loss_frac` 배 이하로 처음 내려가면 무리의 열린 매매를 모두 닫는다(무리마다 한 번).
+    판정은 결정 층 `cluster_exit`, 무리를 묶고 값을 모으는 일은 펀드 책(판을 건넌다)이 한다.
+
+    Attributes:
+        min_members: 무리로 보는 든 매매 수 하한(2 이상).
+        loss_frac: 닫는 문턱 — 무리 위험의 배수(0 초과).
+        timeframe: 결정 봉을 묶고 점검하는 축 — 그 다리의 진입 축과 같아야 한다(다리를
+            만들 때 본다).
+        check_bars: 결정 봉 마감 뒤 점검하는 봉 수(1 이상).
+
+    Raises:
+        ValueError: 값이 범위 밖이거나 모양이 틀린 경우 — 조용히 끄지 않는다(절대 규칙 #8).
+
+    Note:
+        `timeframe` 은 글로 들어와도 `Timeframe` 으로 바꾼다(`BandExitAfterR.timeframe` 과
+        같은 까닭 · 펀드 재현의 `--set` 이 YAML 사전으로 선언 형을 바로 짓는다).
+    """
+
+    min_members: int
+    loss_frac: Decimal
+    timeframe: Timeframe
+    check_bars: int
+
+    def __post_init__(self) -> None:
+        """값이 무리 청산 규칙으로서 말이 되는지."""
+        object.__setattr__(self, "timeframe", Timeframe(self.timeframe))
+        if type(self.min_members) is not int or self.min_members < 2:
+            raise ValueError(f"min_members 는 2 이상의 정수: {self.min_members!r}")
+        _whole_hours("check_bars", self.check_bars)
+        frac = cast("object", self.loss_frac)
+        if not isinstance(frac, Decimal) or not frac.is_finite() or frac <= 0:
+            raise ValueError(f"loss_frac 는 0 보다 큰 수: {frac!r}")
+
+
+SHADOW_BRAKE_MODES = frozenset({"both", "log"})
+"""그림자 브레이크 꼴(T1275) — `both` = 브레이크가 그림자 낙폭을 본다 · `log` = 셈 · 기록만."""
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRiskCap:
+    """열린 위험 합 상한 선언 — 새 진입 위험 + 열린 위험 합이 상한을 넘으면 새 진입을 줄인다(T1275).
+
+    위험 = 허용 크기 ÷ 자리 x 손절 거리 %(계좌 %). 열린 매매는 그 진입 때 자리 예산 x 자리 수 ÷ 지금
+    총자본으로 환산한다. 줄인 비 k = (상한 - 열린 합) ÷ 새 진입 위험(0 ~ 1) · 0 이하면 안 든다 ·
+    최소 진입 하한은 없다. 판정은 결정 층 `open_risk_room`.
+
+    Attributes:
+        cap_pct: 위험 합 상한(계좌 %).
+        shadow_brake: 그림자 브레이크 꼴(`SHADOW_BRAKE_MODES`) — 이 상한이 줄여 든 매매가 닫힐 때
+            펀드 브레이크가 보는 장부에 "안 줄였다면" 의 손익을 곱셈 꼴로 적는다. None = 그림자 없음
+            (지금 브레이크). 따로 켤 수 없다(줄인 매매가 있어야 그림자가 있다).
+
+    Raises:
+        ValueError: 값이 범위 밖이거나 모르는 꼴인 경우 — 조용히 끄지 않는다(절대 규칙 #8).
+    """
+
+    cap_pct: Decimal
+    shadow_brake: str | None = None
+
+    def __post_init__(self) -> None:
+        """값이 상한으로서 말이 되는지."""
+        cap = cast("object", self.cap_pct)
+        if not isinstance(cap, Decimal) or not cap.is_finite() or cap <= 0:
+            raise ValueError(f"cap_pct 는 0 보다 큰 수: {cap!r}")
+        mode = cast("object", self.shadow_brake)
+        if mode is not None and (not isinstance(mode, str) or mode not in SHADOW_BRAKE_MODES):
+            raise ValueError(f"shadow_brake 는 {sorted(SHADOW_BRAKE_MODES)} 가운데 하나: {mode!r}")
+
+
+@dataclass(frozen=True, slots=True)
 class PeerOpenCap:
     """**다른 다리가 몰려 있으면** 이 다리는 새로 안 든다 — 짝 다리 보유가 `count` 이상 (512차 N4).
 
@@ -2440,6 +2633,13 @@ class Playbook:
 
     손절이 먼저다(같은 판정 걸음이면 손절). ⛔ None 이면 동결이다 (§5.6.2).
     """
+    band_exit_after_r: BandExitAfterR | None = None
+    """보유 중 이익이 처음 손절 거리의 R 배를 넘고 다른 축 %B 가 문턱 이상이면 전량 나간다 (T1275).
+
+    모양은 `BandExitAfterR`. 진입 뒤 닫힌 그 축 봉마다 한 번 본다 · 신호 청산 길(그 걸음 종가 ·
+    러너 시장가)로 나가고 기록 `note` 에 `band_exit` 를 남긴다. 손절 · 목표 · 시간 청산이 먼저다.
+    롱 · 숏 모두 돈다(숏은 1 - %B). ⛔ None 이면 동결이다 (§5.6.2).
+    """
     macd_exit_below_long: bool | None = None
     """롱 보유 중 판정 TF 의 MACD 선이 시그널 **아래에서 마감**하면 전량 나간다 (419 · 420차).
 
@@ -2638,6 +2838,34 @@ class Playbook:
     """같은 때 든 진입들의 손절 기준 위험 합 상한(T1004) — 펀드 문이 뒤 진입을 줄인다.
 
     펀드 다리 값이라 돌던 펀드엔 묶음 `legs_revision` 을 올려야 들어간다.
+
+    ⛔ None 이면 동결이다 (§5.6.2)."""
+    episode_cap: EpisodeCap | None = None
+    """사건 첫 신호 뒤 오래된 신호로는 안 든다(T1275) — 펀드 문이 신호 사슬(펀드 기억)로 가린다.
+
+    펀드 다리 값이라 돌던 펀드엔 묶음 `legs_revision` 을 올려야 들어간다.
+
+    ⛔ None 이면 동결이다 (§5.6.2)."""
+    rest_after_peer_stops: PeerStopRest | None = None
+    """지켜보는 다리들이 최근 손절을 몰아 냈으면 이 다리는 쉰다(T1275) — 펀드 문이 다른 다리의
+    닫힌 기록(떼어진 판은 펀드 기억)을 센다.
+
+    펀드 다리 값이라 돌던 펀드엔 묶음 `legs_revision` 을 올려야 들어간다.
+
+    ⛔ None 이면 동결이다 (§5.6.2)."""
+    open_risk_cap: OpenRiskCap | None = None
+    """이 다리의 열린 위험 합 상한(T1275) — 펀드 문이 청산선 문 뒤에서 새 진입을 줄인다. 안의
+    `shadow_brake` 는 펀드 브레이크(모든 다리)가 보는 장부를 바꾼다.
+
+    펀드 다리 값이라 돌던 펀드엔 묶음 `legs_revision` 을 올려야 들어간다.
+
+    ⛔ None 이면 동결이다 (§5.6.2)."""
+    cluster_exit: ClusterExit | None = None
+    """같은 결정 봉에 든 이 다리 매매들을 무리로 보고 무리 값이 문턱 아래면 함께 닫는다(T1275) —
+    펀드 책이 판들을 건너 판정하고 세션은 그 답만 받아 신호 청산으로 나간다.
+
+    펀드 다리 값이라 돌던 펀드엔 묶음 `legs_revision` 을 올려야 들어간다. 세션은 이 선언을 읽지
+    않는다(펀드 다리 저장본만 판정한다 · 선언이 두 곳에서 갈리지 않게).
 
     ⛔ None 이면 동결이다 (§5.6.2)."""
     weak_bar_skip: WeakBarSkip | None = None

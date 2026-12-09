@@ -26,13 +26,13 @@ import json
 from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from updown.analysis.detectors.base import MarketContext
 from updown.analysis.detectors.registry import SetupRegistry
@@ -60,7 +60,13 @@ from updown.analysis.indicators.reversal import (
     reversal_confirmed,
     spinning,
 )
-from updown.analysis.playbook.types import CoinFundingLock, CoinLock, MarketLock, Playbook
+from updown.analysis.playbook.types import (
+    BandExitAfterR,
+    CoinFundingLock,
+    CoinLock,
+    MarketLock,
+    Playbook,
+)
 from updown.analysis.structures.box_range import SPAN_COVER, box_span
 from updown.analysis.structures.level_book import build_levels, roles_at
 from updown.analysis.structures.swing import SwingKind, find_pivots
@@ -76,8 +82,10 @@ from updown.common.domain.setup import TradeSetup
 from updown.common.domain.trade_tick import BarDelta
 from updown.common.domain.venue_series import VenueSeries
 from updown.common.logging.setup import get_logger
+from updown.decision.cluster_exit import ClusterCall
 from updown.decision.portfolio_rules import Grant, stop_distance_pct
 from updown.decision.risk.atr_trail import atr_trail_exit_hit
+from updown.decision.risk.band_exit import band_exit_check
 from updown.decision.risk.breakeven import breakeven_stop
 from updown.decision.risk.merged_liquidation import (
     MergedLeg,
@@ -269,6 +277,65 @@ class StopAwareGate(Protocol):
         Returns:
             허용 크기 · 막은 사유 · 크기를 줄인 장치.
         """
+        ...
+
+
+@runtime_checkable
+class RiskStopAwareGate(Protocol):
+    """**실제로 걸 손절**(청산선 상한 뒤)까지 받아 답하는 문 (T1275 · 열린 위험 합 상한).
+
+    선언한 다리만 받는다(`wants_risk_stop`) — 선언이 없는 다리는 지금까지처럼 `grant_stop_for` 로
+    묻는다(세션이 아무것도 더 셈하지 않는다). 구현은 `orchestration/rebalancer/gate.LegGate`.
+    """
+
+    def wants_risk_stop(self, leg: str) -> bool:
+        """그 다리의 문이 실제로 걸 손절을 받나."""
+        ...
+
+    def grant_stop_for(
+        self,
+        leg: str,
+        at: datetime,
+        exposure: Decimal,
+        stop_pct: Decimal | None,
+        *,
+        risk_stop_pct: Decimal | None = None,
+    ) -> Grant:
+        """그 다리의 문에 셋업 손절 폭 · 실제로 걸 손절 폭과 함께 묻는다."""
+        ...
+
+
+@runtime_checkable
+class SignalAware(Protocol):
+    """다리의 **신호**를 들어 펀드 기억에 잇는 문 (T1275 · 사건 상한).
+
+    진입 여부와 떼어 놓는다 — 이 걸음에 시도하지 못한 후보(첫 후보만 시도 · 뒤 문에 막힘)도
+    신호로는 센다. 구현은 `orchestration/rebalancer/gate.LegGate`.
+    """
+
+    def listens_to(self, leg: str) -> bool:
+        """그 다리의 신호를 듣나."""
+        ...
+
+    def note_signal(self, leg: str, at: datetime) -> bool:
+        """그 다리의 신호를 잇는다 — 새 사건이 열렸으면 참."""
+        ...
+
+
+@runtime_checkable
+class ClusterExitAware(Protocol):
+    """판을 건너 **무리 단위 청산**을 판정하는 펀드 책 (T1275 D).
+
+    세션은 선언을 읽지 않는다 — 책(펀드 다리 저장본)이 판정하고 세션은 답만 받아 신호 청산으로
+    나간다. 구현은 `orchestration/rebalancer/cluster_exit.ClusterExitBook`.
+    """
+
+    def wants_setup_stop(self, leg: str) -> bool:
+        """그 다리의 기록에 셋업 손절(β 앞)을 적어야 하나(무리 위험 재료)."""
+        ...
+
+    def cluster_verdict(self, record: TradeRecord, now: datetime) -> ClusterCall | None:
+        """보유 매매의 무리 답 — 이 다리 선언이 없거나 점검 창 밖이면 None."""
         ...
 
 
@@ -1021,6 +1088,13 @@ class Session:
     """
     lock_waiting: datetime | None = None
     """입력을 몰라 아직 판정하지 못한 잠그기 점검 시각(`lock_retry` 일 때만 · T1060)."""
+    fund_exits: ClusterExitAware | None = None
+    """**펀드 층의 무리 단위 청산 책** (T1275 D) — 펀드가 판들을 묶을 때 끼운다(`wire_legs`).
+
+    None(단일 세션 · 백테스트 · 선언 없는 펀드)이면 없는 것과 같다 — 동결 무변화."""
+    cluster_waiting: datetime | None = None
+    """무리 답을 몰라(다른 판의 그 봉 종가가 아직 안 옴) 아직 판정하지 못한 가장 이른 점검 시각
+    (T1275 D) — 러너 · 재현 하네스가 `cluster_recheck` 로 다시 묻는다. 없으면 None."""
     coin_funding: tuple[tuple[datetime, Decimal], ...] | None = None
     """이 종목의 정산 펀딩 — `(정산 시각, 간격으로 맞춘 % / 8h)` 오름차순 · 러너 · 재현 주입(코인
     잠그기 `CoinFundingLock` · T1060).
@@ -1617,6 +1691,9 @@ class Session:
     _gate_step_wide: bool = False
     """마지막 `_gate` 막힘이 걸음 전체였나(`gate_block_is_step_wide`) — `_enter_one` 이 다음 후보로
     넘어갈지 고르는 데만 읽는다(T1224 ④ · 판정엔 안 쓴다)."""
+    _gate_risk_k: Decimal | None = None
+    """마지막 `_gate` 허가에서 열린 위험 합 상한이 줄인 비(T1275 · `Grant.risk_k`) — 같은 함수가
+    바로 그 매매 기록의 `risk_cap_k` 로 옮긴다. 줄이지 않았으면 None."""
     _add_seen: dict[str, datetime] = field(default_factory=lambda: dict[str, datetime]())
     """불타기 판정이 이미 본 마지막 판정 TF 봉(매매별 · T308). 다시 훑지 않으려는 표시일 뿐 —
     판정 결과(`add_at` · `add_broken`)는 기록에 있어 재시작해도 같은 답이 나온다."""
@@ -1636,6 +1713,21 @@ class Session:
         default_factory=lambda: set[tuple[str, str, datetime]]()
     )
     """모름을 이미 센 `(매매, 잠그기, 점검 시각)` — 러너가 같은 점검을 다시 걸어도 한 번만 센다."""
+    _band_seen: dict[str, datetime] = field(default_factory=lambda: dict[str, datetime]())
+    """띠 청산(`band_exit_after_r`)이 이미 판정한 마지막 봉 시작(매매별 · T1275).
+
+    1H 로 걷는 판은 같은 4H 봉을 네 걸음 본다 — 점검 수(`band_exit:checked`)를 봉마다 한 번으로
+    세려는 표시일 뿐이다. 같은 봉이면 같은 답이라 재시작으로 비어도 판정은 같다(규칙 #5)."""
+    _band_noted: set[tuple[str, datetime | None]] = field(
+        default_factory=lambda: set[tuple[str, datetime | None]]()
+    )
+    """띠 청산 모름을 이미 센 `(매매, 봉 시작)` — 같은 봉을 다시 봐도 한 번만 센다.
+
+    축 자체가 급전에 없으면 봉 시작 대신 None 을 적는다(매매마다 한 번)."""
+    _cluster_noted: set[tuple[str, datetime]] = field(
+        default_factory=lambda: set[tuple[str, datetime]]()
+    )
+    """무리 답 모름을 이미 센 `(매매, 점검 시각)` — 같은 점검을 다시 물어도 한 번만(T1275 D)."""
     flip_on_event: bool = False
     """반대 **돌파 사건**이 뜨면 보유분을 즉시 청산하고 뒤집는다 (T46 ① · 플레이북 플래그).
 
@@ -3901,6 +3993,9 @@ class Session:
             돈다(각 몫은 자기 매매법의 청산 규칙을 쓴다). 몫이 0 · 1개면 예전과 한 글자도
             다르지 않다.
         """
+        if self._cursor is None and self.fund_exits is not None:
+            # T1275 D — 무리 답 기다림은 이 걸음의 물음이 다시 적는다(몫마다 돌기 전에 한 번 비움).
+            self.cluster_waiting = None
         if len(self._held) > 1 and self._cursor is None:
             closed: list[TradeRecord] = []
             for share in self.positions:
@@ -4266,6 +4361,8 @@ class Session:
             if book.flip_on_turn and self._turning(against=long):
                 flipped = True
             reverse = False
+            # 신호 청산 가운데 어느 규칙이었나 — 기록 `note` 에 남긴다(새 `Outcome` 값을 안 만든다).
+            exit_note: str | None = None
             if self.flip_on_engulf and self._engulf_reversal(against=long):
                 flipped = True
                 reverse = True
@@ -4363,6 +4460,13 @@ class Session:
                 ):
                     flipped = True
                     self._count("atr_trail_exit")
+            # ⭐ T1275 — R 배 뒤 띠 위치 청산(`band_exit_after_r`) · 진입 뒤 닫힌 그 축 봉마다
+            #    한 번. 손절 · 목표 · 시간 청산은 위에서 먼저 봤다. None 이면 이 가지는 없는 것과
+            #    같다.
+            band_rule = book.band_exit_after_r
+            if not flipped and band_rule is not None and self._band_exit(held, band_rule):
+                flipped = True
+                exit_note = "band_exit"
             # 🔴 **숏 거울상** (T290) — 판정 TF 종가가 SMA(N) **위로 마감**하면 숏을 전량 정리한다.
             #    닫힌 삼각수렴 하방 이탈 숏의 청산이다. None 이면 이 가지는 없는 것과 같다.
             if not flipped and not long and book.ma_exit_above_short is not None:
@@ -4397,6 +4501,14 @@ class Session:
                     line, signal = series.line[-1], series.signal[-1]
                     if line is not None and signal is not None and line > signal:
                         flipped = True
+            # ⭐ T1275 D — 무리 단위 청산(펀드 책이 판을 건너 판정 · 세션은 답만 받는다). 다른
+            #    신호 청산 뒤 · 불타기 앞(측정 엔진은 같은 시각 무리 점검을 불타기 · 새 진입보다
+            #    먼저 본다). 책이 없으면(단일 세션 · 선언 없는 펀드) 이 가지는 없는 것과 같다.
+            if not flipped and self.fund_exits is not None:
+                cluster_note = self._cluster_exit(held, bar)
+                if cluster_note is not None:
+                    flipped = True
+                    exit_note = cluster_note
             # ⭐ **불타기 판정** (T308) — 이 봉에서 나가지 않는 매매만 본다(롱 · 숏 거울 · 376차).
             #    기록만 한다:
             #    추가 주문 · 증거금은 러너 몫이고 크기는 펀드 문(`_gate_add`)이 답한다.
@@ -4459,6 +4571,8 @@ class Session:
                     outcome=Outcome.SIGNAL_EXIT,
                     cost_pct=self._exit_cost(held, Outcome.SIGNAL_EXIT),
                 )
+                if exit_note is not None:
+                    done = replace(done, note=exit_note)
                 self.ledger.replace(done)
                 self._open = None
                 self.journal()
@@ -4591,6 +4705,204 @@ class Session:
                 break
             count += 1
         return count
+
+    def _band_exit(self, held: TradeRecord, rule: BandExitAfterR) -> bool:
+        """R 배 뒤 띠 위치 청산 — 이 걸음에 나가야 하나 (T1275 · 선언 `band_exit_after_r`).
+
+        Args:
+            held: 보유 기록(`opened_at` 이 있다).
+            rule: 이 매매를 낸 매매법의 선언.
+
+        Returns:
+            나가야 하면 참. 점검할 봉이 없거나 · 이미 본 봉이거나 · 판정 재료를 모르면 거짓.
+
+        Note:
+            판정은 결정 층 `band_exit_check` 가 한다(절대 규칙 #4). 체결 시각은 `_bars_held` ·
+            잠그기와 같은 자(체결 봉 시작 + 걷는 축 한 봉)라 체결 봉이 든 축 봉은 점검이 아니다.
+            R 의 자 = 처음 손절(β 상한 뒤 · 없으면 지금 손절 — 이 장치를 둔 다리는 진입 뒤 손절을
+            옮기지 않는다). 모르면 나가지 않고 `band_exit:unknown` 으로 봉마다 한 번 센다 — 같은
+            봉은 다음 걸음에 다시 본다(손절 · 목표 · 시간 청산은 그대로 지킨다).
+        """
+        opened = held.opened_at
+        if opened is None:
+            return False
+        frame = rule.timeframe
+        if frame not in self.feed.timeframes:
+            self._band_unknown(held, None, "frame")
+            return False
+        gauge = self._frame(frame, None)
+        rows: Sequence[Candle] = () if gauge is None else gauge.rows
+        base = held.initial_stop if held.initial_stop is not None else held.planned_stop
+        check = band_exit_check(
+            rows,
+            filled_at=opened + interval(self.price_frame or self.step_frame),
+            span=frame_span(frame),
+            entry=held.entry,
+            initial_stop=base,
+            long=held.direction is Direction.LONG,
+            r_mult=rule.r,
+            period=rule.period,
+            mult=rule.mult,
+            pct_b=rule.pct_b,
+        )
+        if check is None:
+            return False
+        seen = self._band_seen.get(held.trade_id)
+        if seen is not None and check.bar_ts <= seen:
+            return False
+        if check.hit is None:
+            self._band_unknown(held, check.bar_ts, "risk" if check.r_now is None else "pct_b")
+            return False
+        self._band_seen[held.trade_id] = check.bar_ts
+        self._count("band_exit:checked")
+        if not check.hit:
+            return False
+        self._count("band_exit")
+        _logger.info(
+            "session_band_exit",
+            payload={
+                "trade_id": held.trade_id,
+                "at": (check.bar_ts + frame_span(frame)).isoformat(),
+                "check": check.index,
+                "armed_check": check.armed_index,
+                "r_now": str(check.r_now),
+                "pct_b": str(check.pct_b),
+                "note": "R 배를 넘고 띠 위치가 문턱 위 — 신호 청산으로 전량(T1275)",
+            },
+        )
+        return True
+
+    def _cluster_exit(self, held: TradeRecord, bar: Candle) -> str | None:
+        """무리 단위 청산 — 이 걸음에 나가야 하나 (T1275 D · 펀드 책의 답).
+
+        Args:
+            held: 보유 기록.
+            bar: 이 걸음의 가격 축 봉(방금 닫힌 봉) — 지금 시각 = 이 봉 끝.
+
+        Returns:
+            나가야 하면 기록 `note` 에 남길 표(`cluster_exit:<결정 봉 ISO>`) · 아니면 None.
+
+        Note:
+            판정은 펀드 책 → 결정 층 `cluster_check` 가 한다(절대 규칙 #4 · 세션은 답만 받는다).
+            답을 모르면(다른 판의 그 봉 종가가 아직 안 옴) 나가지 않고 `cluster_waiting` 에
+            남긴다 — 러너 · 재현 하네스가 `cluster_recheck` 로 다시 묻는다(손절 · 목표 · 시간
+            청산은 그대로). 걸린 점검보다 늦은 걸음에 나가면 `cluster_exit:late` 를 같이 센다
+            (닫는 값이 측정의 그 점검 종가와 다르다 — 재현 관측).
+        """
+        book = self.fund_exits
+        if book is None:
+            return None
+        now = bar.ts + interval(self.price_frame or self.step_frame)
+        call = book.cluster_verdict(held, now)
+        if call is None:
+            return None
+        if call.hit is None:
+            if self.cluster_waiting is None or call.at < self.cluster_waiting:
+                self.cluster_waiting = call.at
+            key = (held.trade_id, call.at)
+            if key not in self._cluster_noted:
+                self._cluster_noted.add(key)
+                self._count("cluster_exit:unknown")
+            return None
+        if not call.hit:
+            return None
+        self._count("cluster_exit")
+        late = now > call.at
+        if late:
+            self._count("cluster_exit:late")
+        check = call.check
+        # 🔴 관측이 청산을 막으면 안 된다(#8-1 — 위험을 줄이는 행동) — 로그를 적다 난 예외는 삼킨다.
+        with suppress(Exception):
+            _logger.info(
+                "session_cluster_exit",
+                payload={
+                    "trade_id": held.trade_id,
+                    "playbook": held.playbook,
+                    "bar": call.bar.isoformat(),
+                    "at": call.at.isoformat(),
+                    "now": now.isoformat(),
+                    "late": late,
+                    "close": str(bar.close),
+                    "value": None if check is None else str(check.value),
+                    "risk": None if check is None else str(check.risk),
+                    "ratio": None if check is None or check.ratio is None else str(check.ratio),
+                    "members": None if check is None else check.members,
+                    "open": None if check is None else check.open,
+                    "note": "무리 값이 문턱 아래 — 신호 청산으로 전량(T1275 D)",
+                },
+            )
+        return f"cluster_exit:{call.bar.isoformat()}"
+
+    def cluster_recheck(self) -> tuple[TradeRecord, ...]:
+        """무리 답을 몰라 미룬 보유를 **걸음 밖에서** 다시 묻고, 걸렸으면 닫는다 (T1275 D).
+
+        Returns:
+            이번에 닫은 기록들(러너가 거래소에서 닫는다 · 재현 하네스는 걸음 뒤 일을 한다).
+
+        Note:
+            닫는 값은 마지막 걸음의 가격 축 봉 종가다(`_settle` 신호 청산과 같은 자 · 실계좌는 러너
+            시장가가 실제 값). 이 걸음에서 다른 청산이 먼저 닫은 기록은 여기 오지 않는다. 미룬 것이
+            없거나 책이 없으면 아무것도 안 한다. 무리 청산은 **위험을 줄이는 행동**이다(#8-1) —
+            기록 · 로그 적재가 실패해도 부르는 쪽(러너)이 집행한다.
+        """
+        if self.fund_exits is None or self.cluster_waiting is None:
+            return ()
+        bar = self._tick()
+        if bar is None:
+            return ()
+        self.cluster_waiting = None
+        closed: list[TradeRecord] = []
+        if len(self._held) > 1 and self._cursor is None:
+            for share in self.positions:
+                with self._on_leg(share.playbook):
+                    closed.extend(self._cluster_close(bar))
+        else:
+            closed.extend(self._cluster_close(bar))
+        return tuple(closed)
+
+    def _cluster_close(self, bar: Candle) -> tuple[TradeRecord, ...]:
+        """지금 가리키는 보유 하나를 무리 답으로 닫는다 — `cluster_recheck` 의 몫마다 한 번."""
+        held = self._open
+        if held is None or held.outcome is not Outcome.OPEN:
+            return ()
+        note = self._cluster_exit(held, bar)
+        if note is None:
+            return ()
+        done = held.closed(
+            at=bar.ts,
+            price=bar.close,
+            outcome=Outcome.SIGNAL_EXIT,
+            cost_pct=self._exit_cost(held, Outcome.SIGNAL_EXIT),
+        )
+        done = replace(done, note=note)
+        self.ledger.replace(done)
+        self._open = None
+        self.journal()
+        return (done,)
+
+    def _band_unknown(self, held: TradeRecord, bar_ts: datetime | None, why: str) -> None:
+        """띠 청산 판정 재료를 몰라 못 본 것을 센다 — 매매 · 봉마다 한 번 (T1275).
+
+        Args:
+            held: 보유 기록.
+            bar_ts: 점검하려던 봉 시작. 축 자체가 급전에 없으면 None.
+            why: 모르는 까닭(`frame` 축 없음 · `risk` 처음 손절 거리 0 이하 · `pct_b` 봉 모자람 ·
+                편차 0).
+        """
+        key = (held.trade_id, bar_ts)
+        if key in self._band_noted:
+            return
+        self._band_noted.add(key)
+        self._count("band_exit:unknown")
+        _logger.warning(
+            "session_band_exit_unknown",
+            payload={
+                "trade_id": held.trade_id,
+                "bar": None if bar_ts is None else bar_ts.isoformat(),
+                "why": why,
+                "note": "띠 청산 판정 재료를 모른다 — 안 나간다(손절 · 목표 · 시간 청산은 그대로)",
+            },
+        )
 
     def _maybe_add(self, book: Playbook, now: datetime) -> None:
         """확인된 강한 돌파면 불타기 시각 · 가격을 기록에 적는다 (T308 · 366 ~ 370차).
@@ -5875,14 +6187,22 @@ class Session:
         # T1224 ④ — 다리마다 문이면 막힘은 늘 그 다리 몫이다(다음 후보는 자기 문으로 다시 묻는다).
         per_leg = leg is not None and isinstance(gate, (StopAwareGate, LegAwareGate))
         self._gate_step_wide = False
-        if leg is not None and isinstance(gate, StopAwareGate):
-            # T1004 — 손절 기준 위험을 보는 펀드 규칙이 있을 수 있다. 계획 손절 폭을 같이 넘긴다
-            #    (모르면 None — 그 규칙이 선언된 다리면 문이 보류로 막는다 · #8-1).
-            stop_pct = (
-                None
-                if entry is None or setup is None
-                else stop_distance_pct(entry, setup.stop_loss)
+        self._gate_risk_k = None
+        # T1004 — 손절 기준 위험을 보는 펀드 규칙이 있을 수 있다. 계획 손절 폭을 같이 넘긴다
+        #    (모르면 None — 그 규칙이 선언된 다리면 문이 보류로 막는다 · #8-1).
+        stop_pct = (
+            None if entry is None or setup is None else stop_distance_pct(entry, setup.stop_loss)
+        )
+        risk_gate: RiskStopAwareGate | None = (
+            cast("RiskStopAwareGate", gate) if isinstance(gate, RiskStopAwareGate) else None
+        )
+        if leg is not None and risk_gate is not None and risk_gate.wants_risk_stop(leg):
+            # T1275 — 열린 위험 합 상한은 **실제로 걸 손절**(β 상한으로 당긴 뒤)로 잰다 — 셋업
+            #    손절로 재면 위험을 크게 봐 측정보다 더 줄인다(설계 결정 B-1). 선언한 다리만.
+            given = risk_gate.grant_stop_for(
+                leg, at, exposure, stop_pct, risk_stop_pct=self._risk_stop_pct(entry, setup)
             )
+        elif leg is not None and isinstance(gate, StopAwareGate):
             given = gate.grant_stop_for(leg, at, exposure, stop_pct)
         elif leg is not None and isinstance(gate, LegAwareGate):
             given = gate.grant_for(leg, at, exposure)
@@ -5912,6 +6232,10 @@ class Session:
                 },
             )
             return None
+        if given.risk_k is not None:
+            # T1275 — 열린 위험 합 상한이 줄였다: 비는 그 매매 기록에 적힌다(그림자 브레이크 재료).
+            self._gate_risk_k = given.risk_k
+            self._count("open_risk:fit")
         if given.shrunk is not None:
             # 🔴 **장치별로 센다** — 브레이크와 총 명목 맞춤은 각각 진입의 절반 넘게 걸린다.
             #    한 칸에 섞으면 "상한이 실제로 몇 번 일했나" 를 되물을 수 없다 (§1-0s).
@@ -5927,6 +6251,51 @@ class Session:
                 },
             )
         return given.size
+
+    def _setup_stop_for(self, leg: str, setup: TradeSetup) -> Decimal | None:
+        """기록에 적을 셋업 손절(β 앞) — 무리 단위 청산 책이 그 다리에 원할 때만 (T1275 D).
+
+        Args:
+            leg: 진입을 낸 매매법의 귀속 키.
+            setup: 그 후보의 셋업.
+
+        Returns:
+            셋업 손절가. 책이 없거나 그 다리 선언이 없으면 None — 기록 · 저장 꼴이 한 글자도 안
+            바뀐다(동결 · `add_to_json` 덩어리가 안 생긴다).
+        """
+        book = self.fund_exits
+        if book is None or not book.wants_setup_stop(leg):
+            return None
+        return setup.stop_loss
+
+    def _risk_stop_pct(self, entry: Decimal | None, setup: TradeSetup | None) -> Decimal | None:
+        """이 진입이 **실제로 걸 손절**의 거리 % — 셋업 손절을 β 청산선 상한으로 당긴 값 (T1275).
+
+        Args:
+            entry: 계획 진입가.
+            setup: 그 후보의 셋업.
+
+        Returns:
+            거리 %. 진입가 · 셋업을 모르면 None(열린 위험 합 상한을 선언한 다리면 문이 보류한다).
+
+        Note:
+            기록을 만든 뒤 `_cap_to_liquidation` 이 하는 것과 같은 `capped_stop`(같은 원장 배율 ·
+            같은 비율)이다 — 문은 기록보다 먼저 묻기 때문에 여기서 미리 셈한다. β 가 꺼져 있으면
+            셋업 손절 그대로. 진입 봉 꼬리 손절(`wick_stop`)은 측정이 안 셌으므로 넣지 않는다.
+        """
+        if entry is None or setup is None:
+            return None
+        stop = setup.stop_loss
+        ratio = self.stop_cap_ratio
+        if ratio is not None:
+            stop = capped_stop(
+                entry=entry,
+                stop=stop,
+                leverage=self.ledger.leverage,
+                ratio=ratio,
+                short=setup.stop_loss > setup.avg_entry,
+            )
+        return stop_distance_pct(entry, stop)
 
     def book_for(self, direction: Direction) -> Playbook:
         """그 방향의 포지션을 **맡을 매매법** — 거래소에서 되읽은 포지션의 귀속에 쓴다 (T291).
@@ -6195,6 +6564,8 @@ class Session:
             hold_level=setup.hold_level,
             max_hold_bars=setup.max_hold_bars,
             evidence=setup.evidence,
+            risk_cap_k=self._gate_risk_k,  # T1275 — 열린 위험 합 상한이 줄인 비(없으면 None)
+            setup_stop=self._setup_stop_for(owner, setup),  # T1275 D — 무리 위험 재료
         )
         # 🔴 **부르기 전에 기하를 본다.** 지정가라 진입가가 이미 정해져 있으므로,
         #    성립하지 않는 계획은 **주문조차 안 나간다** (사고 ⑦ 이 하려던 일이다).
@@ -6856,6 +7227,10 @@ class Session:
             for item in off:
                 self._note_proposal_blocked("entry_off", item)
             open_to_entry = [item for item in open_to_entry if item not in off]
+        # ⭐ T1275 — 신호를 듣는 문(사건 상한)이면 이 걸음의 후보를 **시도 전에** 신호로 알린다 —
+        #    첫 후보만 시도해도 · 뒤 문에 막혀도 사슬은 잇는다. 이 다리가 이 판에 이미 들어 있으면
+        #    (같은 다리 보유 중) 신호로 안 센다 — 연구 줄도 종목마다 한 번에 하나만 들었다.
+        heard = self._heard_signals(open_to_entry)
         if self._held:
             # ⭐ T320 — 보유 중이면 **같은 방향 몫을 더할 수 있는 다리**의 후보만 남는다.
             open_to_entry = [
@@ -6868,10 +7243,14 @@ class Session:
                     else Direction.LONG,
                 )
             ]
-        if not open_to_entry:
+        if not open_to_entry and not heard:
             return None
         bar = self._tick()
         if bar is None:
+            return None
+        if heard:
+            self._note_signals(heard, bar.ts)
+        if not open_to_entry:
             return None
         if not self.try_next_candidate:
             # T1224(T1185 A) — 한 걸음에 후보 하나만 시도한다. 뒤 후보는 앞 후보가 문에 막혀도
@@ -6893,6 +7272,40 @@ class Session:
                 self._note_proposal_blocked(code, item)
             return tried if isinstance(tried, TradeRecord) else None
         return None
+
+    def _heard_signals(self, items: Sequence[Proposal]) -> list[Proposal]:
+        """문이 신호로 들을 후보 — 신호를 듣는 문이 아니면 늘 빈 목록(동결 · T1275).
+
+        Args:
+            items: 진입 거르기(막힌 후보 · 시장 · 분기 목록 · 진입 끔)를 지난 후보.
+
+        Returns:
+            그 다리의 문이 신호를 듣고 · 이 판에 그 다리 몫이 없는 후보.
+        """
+        gate = self.entry_gate
+        if not isinstance(gate, SignalAware):
+            return []
+        return [
+            item
+            for item in items
+            if item.playbook.attribution not in self._held
+            and gate.listens_to(item.playbook.attribution)
+        ]
+
+    def _note_signals(self, heard: Sequence[Proposal], at: datetime) -> None:
+        """신호를 문에 알린다 — 사슬은 펀드 기억에 이어진다(T1275 · 깔때기 `episode:*`).
+
+        Args:
+            heard: `_heard_signals` 가 고른 후보.
+            at: 문에 물을 때와 같은 이름표(가격 축 마지막 봉 시각).
+        """
+        gate = self.entry_gate
+        if not isinstance(gate, SignalAware):
+            return
+        for item in heard:
+            self._count("episode:signal")
+            if gate.note_signal(item.playbook.attribution, at):
+                self._count("episode:new")
 
     def _enter_one(self, chosen: Proposal, bar: Candle, cost: MarketCosts) -> TradeRecord | _Tried:
         """후보 **하나**로 시장가 진입을 시도한다 — `_enter` 의 몸통 (T1224 ④ 로 떼어 냄).
@@ -7273,6 +7686,8 @@ class Session:
             #    판이 죽은 뒤에는 *"왜 들어갔는지 모르는 매매"* 가 되고, 근거는 거래소
             #    어디에도 없어 되읽을 수 없다.
             evidence=setup.evidence,
+            risk_cap_k=self._gate_risk_k,  # T1275 — 열린 위험 합 상한이 줄인 비(없으면 None)
+            setup_stop=self._setup_stop_for(owner, setup),  # T1275 D — 무리 위험 재료
         )
         # 🔴 **진입가가 확정된 뒤에 기하를 다시 본다** (2026-08-19 사고 ⑦).
         #

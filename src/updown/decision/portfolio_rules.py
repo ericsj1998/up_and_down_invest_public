@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 
@@ -27,6 +27,8 @@ class Grant:
         blocked: 막은 사유(깔때기 라벨) — `"slots"` · `"day_halt"` · `"notional"` · `"brake"`.
             열어도 되면 None.
         shrunk: 크기를 줄인 장치 — `"brake"` · `"notional"` · `"brake+notional"` · None.
+        risk_k: 열린 위험 합 상한(T1275)이 줄인 비(0 초과 1 미만) — 줄이지 않았으면 None. 세션이 그
+            매매 기록에 적고(`risk_cap_k`) 그림자 브레이크가 닫힐 때 읽는다.
 
     Note:
         🔴 **줄인 장치를 따로 적는 이유**(§1-0s 관측 규약 — *새 규칙이 값을 만들면 그 값의
@@ -42,6 +44,7 @@ class Grant:
     size: Decimal
     blocked: str | None = None
     shrunk: str | None = None
+    risk_k: Decimal | None = None
 
 
 def slot_free(open_count: int, slots: int) -> bool:
@@ -249,3 +252,301 @@ def stop_distance_pct(entry: Decimal, stop: Decimal) -> Decimal | None:
     if entry <= 0:
         return None
     return abs(entry - stop) / entry * Decimal(100)
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeStep:
+    """신호 사슬 한 걸음의 답 (T1275 · `episode_verdict`).
+
+    Attributes:
+        first: 이 신호가 든 사건의 첫 신호 시각.
+        last: 이 신호까지의 마지막 신호 시각(사슬을 잇는 기준).
+        late: 사건 첫 신호 뒤 상한 시간을 넘은 신호인가 — 참이면 그 진입은 안 든다.
+        new: 이 신호로 새 사건이 열렸나(관측).
+    """
+
+    first: datetime
+    last: datetime
+    late: bool
+    new: bool
+
+
+def episode_verdict(
+    first: datetime | None,
+    last: datetime | None,
+    at: datetime,
+    *,
+    gap_hours: int,
+    max_hours: int,
+) -> EpisodeStep:
+    """신호를 사건으로 잇고 **사건 첫 신호 뒤 오래된 신호**인지 가린다 (T1275).
+
+    Args:
+        first: 지금 사건의 첫 신호 시각. 없으면 None(사슬 없음).
+        last: 지금 사건의 마지막 신호 시각. 없으면 None.
+        at: 이번 신호 시각.
+        gap_hours: 앞 신호와 이 시간 **넘게** 떨어지면 새 사건이다.
+        max_hours: 사건 첫 신호 뒤 이 시간을 **넘은** 신호는 늦다(안 든다).
+
+    Returns:
+        새 사슬 상태와 판정.
+
+    Note:
+        사슬은 **든 매매가 아니라 신호**로 잇는다 — 이 규칙으로 쉰 신호도 사슬을 잇는다. 부등호는
+        둘 다 엄격하다(정확히 경계면 같은 사건 · 안 늦음). 같은 시각을 두 번 넣어도(재시도) 사슬이
+        안 바뀐다. 앞 신호보다 이른 시각이 늦게 와도(판마다 따로 걷는다) 같은 사건으로 친다.
+    """
+    gap = timedelta(hours=gap_hours)
+    if first is None or last is None or at - last > gap:
+        return EpisodeStep(first=at, last=at, late=False, new=True)
+    return EpisodeStep(
+        first=first,
+        last=max(last, at),
+        late=at - first > timedelta(hours=max_hours),
+        new=False,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PeerExit:
+    """짝 다리의 닫힌 매매 한 건 — 손절 몰림 셈의 입력 (T1275).
+
+    Attributes:
+        trade_id: 매매 id(겹침을 없애는 열쇠 · 종목과 같이 쓴다).
+        leg: 그 매매를 낸 다리의 귀속 키.
+        symbol: 종목.
+        closed_at: 청산 시각(원장 이름표).
+        net_pct: 비용 뺀 가격 손익 %(배율 안 곱함 · 강제청산은 -100). 모르면 None.
+        stop_pct: 처음 손절 거리(진입가의 %). 모르면 None.
+        stop_outcome: 원장 결과가 손절(`STOP_LOSS`)이었나 — 판정에는 안 쓰고 갈린 수만 센다.
+    """
+
+    trade_id: str
+    leg: str
+    symbol: str
+    closed_at: datetime
+    net_pct: Decimal | None
+    stop_pct: Decimal | None
+    stop_outcome: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PeerStopCount:
+    """창 안 짝 다리 손절 셈 (T1275 · `peer_stops_in_window`).
+
+    Attributes:
+        stops: 손절로 센 매매(판정 = 이 수).
+        proxy_only: 손익 어림으로는 손절인데 원장 결과는 손절이 아닌 수(관측).
+        outcome_only: 원장 결과는 손절인데 손익 어림으로는 아닌 수(관측).
+        seen: 창 안 닫힌 매매 수(관측).
+    """
+
+    stops: tuple[PeerExit, ...]
+    proxy_only: int
+    outcome_only: int
+    seen: int
+
+    @property
+    def count(self) -> int:
+        """손절로 센 수."""
+        return len(self.stops)
+
+
+def peer_stops_in_window(
+    exits: Iterable[PeerExit],
+    at: datetime,
+    *,
+    hours: int,
+    stop_frac: Decimal,
+) -> PeerStopCount | None:
+    """`at` 앞 창 `[at - hours, at)` 에 닫힌 짝 다리 매매 가운데 **손절**을 센다 (T1275).
+
+    Args:
+        exits: 짝 다리들의 닫힌 매매(겹침 없이).
+        at: 진입하려는 시각.
+        hours: 창 길이(시간).
+        stop_frac: 손절 어림의 배수 — 순 손익 % 가 `-stop_frac x 처음 손절 %` 이하면 손절이다.
+
+    Returns:
+        셈. 창 안 매매 가운데 손익 · 손절 거리를 모르는 것이 하나라도 있으면 None(모름 — 진입은
+        위험을 늘리는 쪽이라 호출자가 보류한다 · 절대 규칙 #8-1).
+
+    Note:
+        손절은 원장 결과(`STOP_LOSS`)가 아니라 **손익 어림**으로 가린다 — 본전으로 옮긴 손절이나
+        따라 내린 손절로 닫힌 매매는 결과가 손절이어도 잃은 것이 작다. 창 시작은 포함 · 끝(`at`)은
+        뺀다(같은 시각에 닫힌 매매는 안 센다).
+    """
+    since = at - timedelta(hours=hours)
+    stops: list[PeerExit] = []
+    proxy_only = outcome_only = seen = 0
+    for item in exits:
+        if not since <= item.closed_at < at:
+            continue
+        seen += 1
+        if item.net_pct is None or item.stop_pct is None or item.stop_pct <= 0:
+            return None
+        proxy = item.net_pct <= -stop_frac * item.stop_pct
+        if proxy:
+            stops.append(item)
+        if proxy and not item.stop_outcome:
+            proxy_only += 1
+        elif item.stop_outcome and not proxy:
+            outcome_only += 1
+    return PeerStopCount(
+        stops=tuple(sorted(stops, key=lambda item: (item.closed_at, item.symbol, item.trade_id))),
+        proxy_only=proxy_only,
+        outcome_only=outcome_only,
+        seen=seen,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRisk:
+    """열린 매매 한 건의 위험 재료 — 열린 위험 합의 입력 (T1275).
+
+    Attributes:
+        trade_id: 매매 id(같은 시각 다른 규칙이 닫는 구성원을 뺄 때의 열쇠).
+        exposure: 허용 노출(명목 ÷ 진입 때 자리 예산) — 처음 진입 + 문이 허락한 불타기 몫.
+        stop_pct: 처음 손절 거리(진입가의 %). 모르면 None.
+        budget: 진입 때 자리 예산(USDT) — 지금 총자본으로 환산하는 재료. 모르면 None.
+    """
+
+    trade_id: str
+    exposure: Decimal
+    stop_pct: Decimal | None
+    budget: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRiskSum:
+    """열린 위험 합 (T1275 · `open_risk_sum`).
+
+    Attributes:
+        total: 합(지금 총자본 대비 %).
+        count: 센 열린 매매 수.
+        unscaled: 진입 때 예산이나 지금 총자본을 몰라 환산 비 1 로 센 수(관측).
+    """
+
+    total: Decimal
+    count: int
+    unscaled: int
+
+
+def open_risk_sum(
+    rows: Iterable[OpenRisk], slots: int, capital: Decimal | None
+) -> OpenRiskSum | None:
+    """열린 매매들의 손절 기준 위험 합 — 지금 총자본 대비 % (T1275).
+
+    Args:
+        rows: 열린 매매들.
+        slots: 자리 수(위험을 계좌 비율로 바꾸는 분모 · 진입 때 예산 = 그때 총자본 ÷ 자리).
+        capital: 지금 총자본(USDT). 모르면 None.
+
+    Returns:
+        합. 자리가 0 이하거나 손절 거리를 모르는 매매가 하나라도 있으면 None(모름 — 새 진입은
+        위험을 늘리는 쪽이라 호출자가 보류한다 · 절대 규칙 #8-1).
+
+    Note:
+        한 건 = `노출 ÷ 자리 x 손절 % x (진입 때 예산 x 자리 ÷ 지금 총자본)` — 진입 때 잔고 ÷ 지금
+        잔고로 환산한 계좌 %. 예산이나 총자본을 모르면 비 1 로 세고 `unscaled` 에 센다(결정 B-3).
+        노출에는 불타기 몫이 들고 손절 % 는 진입가 기준이다 — 측정한 엔진이 그렇게 셌다.
+    """
+    if slots <= 0:
+        return None
+    total = Decimal(0)
+    count = unscaled = 0
+    for row in rows:
+        if row.stop_pct is None or row.stop_pct < 0:
+            return None
+        scale = Decimal(1)
+        if row.budget is None or row.budget <= 0 or capital is None or capital <= 0:
+            unscaled += 1
+        else:
+            scale = row.budget * Decimal(slots) / capital
+        total += row.exposure / Decimal(slots) * row.stop_pct * scale
+        count += 1
+    return OpenRiskSum(total=total, count=count, unscaled=unscaled)
+
+
+def shadow_mult(mult: Decimal, core_after: Decimal, extra: Decimal) -> Decimal:
+    """그림자 배수 한 걸음 — 줄여 든 매매가 닫힌 몫을 "안 줄였다면" 으로 곱한다 (T1275 C).
+
+    Args:
+        mult: 지금 그림자 배수 m(그림자 장부 = m x 실제 브레이크 장부).
+        core_after: 이번 걸음 뒤 실제 브레이크 장부 잔고 C.
+        extra: 이번 걸음에 닫힌 줄인 매매들의 덧 몫 합 Σ d x (1/k - 1)(d = 실현 손익).
+
+    Returns:
+        새 배수 `m x (C + extra) ÷ C`. C 가 0 이하면 그대로 · 분자가 0 이하면 0(그림자 장부가 바닥).
+
+    Note:
+        곱셈 꼴이다 — 덧 몫을 달러로 쌓으면 큰 승자 뒤 그림자 낙폭이 줄어 브레이크가 둔해진다.
+        한 번에 하나가 닫히면 `(C - d + d ÷ k) ÷ C` 와 같다(측정한 엔진의 닫힘마다 곱).
+    """
+    if core_after <= 0:
+        return mult
+    return mult * max(core_after + extra, Decimal(0)) / core_after
+
+
+def shadow_drawdown(mult: Decimal, index: Decimal, peak: Decimal) -> Decimal:
+    """그림자 낙폭(0 ~ 1) — `1 - m x 지수 ÷ 그림자 고점` (T1275 C).
+
+    Args:
+        mult: 그림자 배수 m.
+        index: 실제 브레이크 장부의 TWR 지수.
+        peak: 그림자 지수(m x 지수)의 고점.
+
+    Returns:
+        낙폭. 고점이 0 이하면 0 · 고점 위면 0.
+    """
+    if peak <= 0:
+        return Decimal(0)
+    return max(peak - mult * index, Decimal(0)) / peak
+
+
+@dataclass(frozen=True, slots=True)
+class OpenRiskRoom:
+    """열린 위험 합 상한의 답 (T1275 · `open_risk_room`).
+
+    Attributes:
+        risk: 새 진입 위험(계좌 % · 줄이기 전 크기).
+        open_sum: 열린 위험 합(계좌 %).
+        k: 줄일 비(0 ~ 1). 1 = 그대로 · 0 이하 = 안 든다.
+        size: 줄인 크기(`size x k` · k 가 0 이면 0).
+    """
+
+    risk: Decimal
+    open_sum: Decimal
+    k: Decimal
+    size: Decimal
+
+
+def open_risk_room(
+    size: Decimal,
+    stop_pct: Decimal,
+    slots: int,
+    *,
+    open_sum: Decimal,
+    cap_pct: Decimal,
+) -> OpenRiskRoom | None:
+    """새 진입을 열린 위험 합 상한의 남은 몫에 맞춘다 (T1275).
+
+    Args:
+        size: 이 진입의 허용 크기(명목 ÷ 자리 예산 · 앞 문들을 다 지난 줄이기 전 값).
+        stop_pct: 이 진입이 실제로 걸 손절의 거리(진입가 대비 % · 청산선 상한으로 당긴 뒤).
+        slots: 자리 수. 0 이하면 위험을 계좌 비율로 못 바꾼다.
+        open_sum: 열린 매매들의 위험 합(계좌 % · `open_risk_sum`).
+        cap_pct: 위험 합 상한(계좌 %).
+
+    Returns:
+        답. 자리가 0 이하면 None.
+
+    Note:
+        `k = (cap - open_sum) ÷ risk` 를 0 ~ 1 로 자른다 · 위험이 0 이하면 1(줄일 것이 없다). 최소
+        진입 하한은 없다 — 0 이하만 건너뛴다(거래소 최소 주문은 집행이 따로 거른다).
+    """
+    if slots <= 0:
+        return None
+    risk = size / Decimal(slots) * stop_pct
+    k = Decimal(1) if risk <= 0 else min(Decimal(1), max(Decimal(0), (cap_pct - open_sum) / risk))
+    return OpenRiskRoom(risk=risk, open_sum=open_sum, k=k, size=size * k)

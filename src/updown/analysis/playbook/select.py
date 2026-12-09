@@ -30,9 +30,11 @@ from updown.analysis.playbook.types import (
     AddOn,
     AnnouncementEntry,
     AtrTrailExit,
+    BandExitAfterR,
     BarTilt,
     BrakeRelease,
     BreadthCap,
+    ClusterExit,
     ClusterRiskCap,
     CoinFundingLock,
     CoinLock,
@@ -46,13 +48,16 @@ from updown.analysis.playbook.types import (
     EarlyEntry,
     EntryLimit,
     EntryRiskGuard,
+    EpisodeCap,
     EventWindow,
     FundingRankRule,
     MarketLock,
     NewHighTilt,
     OpenBarAdd,
+    OpenRiskCap,
     PeerOpenBoost,
     PeerOpenCap,
+    PeerStopRest,
     Playbook,
     PlaybookRegime,
     QuietAdd,
@@ -503,6 +508,195 @@ def entry_risk_guard(raw: object, name: str) -> EntryRiskGuard:
     try:
         return EntryRiskGuard(maint_pct=Decimal(str(body["maint_pct"])))
     except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_BAND_EXIT_KEYS = frozenset({"r", "timeframe", "period", "mult", "pct_b"})
+
+
+def band_exit_after_r(raw: object, name: str) -> BandExitAfterR:
+    """R 배 뒤 띠 위치 청산 한 줄 (T1275).
+
+    꼴(값은 보기): `{r: "1.5", timeframe: 1h, period: 14, mult: "2", pct_b: "0.7"}` — 칸은
+    **모두 꼭** 적는다(코드 기본값 없음 · 임계값은 선언에서).
+
+    Args:
+        raw: 선언 값.
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 칸이 빠졌거나 · 모르는 칸이 있거나 · 값이 범위 밖이거나 모양이 틀린
+            경우(따옴표 없는 참 · 거짓 같은 값도 수로 받지 않는다).
+    """
+    where = f"{name}.band_exit_after_r"
+    body = _declared_body(raw, where, _BAND_EXIT_KEYS)
+    missing = sorted(_BAND_EXIT_KEYS - set(body))
+    if missing:
+        raise PlaybookConfigError(f"{where} 에 빠진 칸: {missing} — 칸은 모두 꼭 적는다")
+
+    def number(key: str) -> Decimal:
+        value = body[key]
+        if isinstance(value, bool):
+            raise ValueError(f"{key} 는 수여야 한다: {value!r}")
+        return Decimal(str(value))
+
+    try:
+        return BandExitAfterR(
+            r=number("r"),
+            timeframe=Timeframe(str(body["timeframe"])),
+            period=body["period"],
+            mult=number("mult"),
+            pct_b=number("pct_b"),
+        )
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_EPISODE_KEYS = frozenset({"gap_hours", "max_hours"})
+
+
+def episode_cap(raw: object, name: str) -> EpisodeCap:
+    """사건 안 늦은 진입 끊기 한 줄 (T1275) — `{gap_hours: 12, max_hours: 6}`(값은 보기).
+
+    칸은 **모두 꼭** 적는다(코드 기본값 없음 · 임계값은 선언에서).
+
+    Args:
+        raw: 선언 값.
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 칸이 빠졌거나 · 모르는 칸이 있거나 · 값이 1 이상의 정수가 아닌 경우
+            (따옴표 친 수 · 참 거짓도 정수로 받지 않는다).
+    """
+    where = f"{name}.episode_cap"
+    body = _declared_body(raw, where, _EPISODE_KEYS)
+    missing = sorted(_EPISODE_KEYS - set(body))
+    if missing:
+        raise PlaybookConfigError(f"{where} 에 빠진 칸: {missing} — 칸은 모두 꼭 적는다")
+    try:
+        return EpisodeCap(gap_hours=body["gap_hours"], max_hours=body["max_hours"])
+    except (TypeError, ValueError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_PEER_STOP_KEYS = frozenset({"legs", "hours", "min_stops", "stop_frac"})
+
+
+def rest_after_peer_stops(raw: object, name: str) -> PeerStopRest:
+    """짝 다리 손절 몰림 뒤 쉼 한 줄 (T1275).
+
+    꼴(값은 보기): `{legs: [다리 id, …], hours: 48, min_stops: 3, stop_frac: "0.8"}` — 칸은
+    **모두 꼭** 적는다. 다리가 같은 묶음의 다른 구성원인지는 펀드 다리를 만들 때 본다.
+
+    Args:
+        raw: 선언 값.
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 칸이 빠졌거나 · 모르는 칸이 있거나 · 값이 범위 밖이거나 모양이 틀린
+            경우.
+    """
+    where = f"{name}.rest_after_peer_stops"
+    body = _declared_body(raw, where, _PEER_STOP_KEYS)
+    missing = sorted(_PEER_STOP_KEYS - set(body))
+    if missing:
+        raise PlaybookConfigError(f"{where} 에 빠진 칸: {missing} — 칸은 모두 꼭 적는다")
+    frac = body["stop_frac"]
+    if isinstance(frac, bool):
+        raise PlaybookConfigError(f"{where} — stop_frac 는 수여야 한다: {frac!r}")
+    try:
+        return PeerStopRest(
+            legs=tuple(_items(body["legs"], f"{where}.legs")),
+            hours=body["hours"],
+            min_stops=body["min_stops"],
+            stop_frac=Decimal(str(frac)),
+        )
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_OPEN_RISK_KEYS = frozenset({"cap_pct", "shadow_brake"})
+
+
+def open_risk_cap(raw: object, name: str) -> OpenRiskCap:
+    """열린 위험 합 상한 한 줄 (T1275) — `{cap_pct: "10", shadow_brake: log}`(값은 보기).
+
+    `cap_pct` 는 꼭 적는다(코드 기본값 없음). `shadow_brake` 만 선택이다 — 없으면 그림자 없음(지금
+    브레이크). 글 값은 허용 목록(`both` · `log`)으로 거른다.
+
+    Args:
+        raw: 선언 값.
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: `cap_pct` 가 빠졌거나 · 모르는 칸이 있거나 · 값이 범위 밖이거나 모양이
+            틀린 경우(따옴표 없는 참 · 거짓을 수로 받지 않는다 · 모르는 그림자 꼴).
+    """
+    where = f"{name}.open_risk_cap"
+    body = _declared_body(raw, where, _OPEN_RISK_KEYS)
+    if "cap_pct" not in body:
+        raise PlaybookConfigError(f"{where} 에 빠진 칸: ['cap_pct'] — 상한은 꼭 적는다")
+    cap = body["cap_pct"]
+    if isinstance(cap, bool):
+        raise PlaybookConfigError(f"{where} — cap_pct 는 수여야 한다: {cap!r}")
+    mode = body.get("shadow_brake")
+    if mode is not None and not isinstance(mode, str):
+        raise PlaybookConfigError(f"{where} — shadow_brake 는 글이어야 한다: {mode!r}")
+    try:
+        return OpenRiskCap(cap_pct=Decimal(str(cap)), shadow_brake=mode)
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        raise PlaybookConfigError(f"{where} — {exc}") from exc
+
+
+_CLUSTER_EXIT_KEYS = frozenset({"min_members", "loss_frac", "timeframe", "check_bars"})
+
+
+def cluster_exit(raw: object, name: str) -> ClusterExit:
+    """무리 단위 청산 한 줄 (T1275).
+
+    꼴(값은 보기): `{min_members: 4, loss_frac: "0.5", timeframe: 4h, check_bars: 12}` — 칸은
+    **모두 꼭** 적는다(코드 기본값 없음 · 임계값은 선언에서). 축이 그 다리의 진입 축과 같은지는
+    펀드 다리를 만들 때 본다.
+
+    Args:
+        raw: 선언 값.
+        name: 오류 메시지에 쓸 위치.
+
+    Returns:
+        선언.
+
+    Raises:
+        PlaybookConfigError: 칸이 빠졌거나 · 모르는 칸이 있거나 · 값이 범위 밖이거나 모양이 틀린
+            경우(따옴표 없는 참 · 거짓을 수로 받지 않는다 · 따옴표 친 수를 정수로 받지 않는다).
+    """
+    where = f"{name}.cluster_exit"
+    body = _declared_body(raw, where, _CLUSTER_EXIT_KEYS)
+    missing = sorted(_CLUSTER_EXIT_KEYS - set(body))
+    if missing:
+        raise PlaybookConfigError(f"{where} 에 빠진 칸: {missing} — 칸은 모두 꼭 적는다")
+    frac = body["loss_frac"]
+    if isinstance(frac, bool):
+        raise PlaybookConfigError(f"{where} — loss_frac 는 수여야 한다: {frac!r}")
+    try:
+        return ClusterExit(
+            min_members=body["min_members"],
+            loss_frac=Decimal(str(frac)),
+            timeframe=Timeframe(str(body["timeframe"])),
+            check_bars=body["check_bars"],
+        )
+    except (TypeError, ValueError, ArithmeticError) as exc:
         raise PlaybookConfigError(f"{where} — {exc}") from exc
 
 
@@ -1614,6 +1808,11 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         else Decimal(str(body["breakeven_after_r"]))
                     ),
                     trail_exit_atr_long=_atr_trail_exit(body, f"playbooks.{name}"),
+                    band_exit_after_r=(
+                        None
+                        if body.get("band_exit_after_r") is None
+                        else band_exit_after_r(body["band_exit_after_r"], f"playbooks.{name}")
+                    ),
                     take_profit_r=_positive_decimal(body, "take_profit_r", f"playbooks.{name}"),
                     trail_exit_pct_long=(
                         None
@@ -1814,6 +2013,28 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         None
                         if body.get("cluster_risk_cap") is None
                         else cluster_risk_cap(body["cluster_risk_cap"], f"playbooks.{name}")
+                    ),
+                    episode_cap=(
+                        None
+                        if body.get("episode_cap") is None
+                        else episode_cap(body["episode_cap"], f"playbooks.{name}")
+                    ),
+                    rest_after_peer_stops=(
+                        None
+                        if body.get("rest_after_peer_stops") is None
+                        else rest_after_peer_stops(
+                            body["rest_after_peer_stops"], f"playbooks.{name}"
+                        )
+                    ),
+                    open_risk_cap=(
+                        None
+                        if body.get("open_risk_cap") is None
+                        else open_risk_cap(body["open_risk_cap"], f"playbooks.{name}")
+                    ),
+                    cluster_exit=(
+                        None
+                        if body.get("cluster_exit") is None
+                        else cluster_exit(body["cluster_exit"], f"playbooks.{name}")
                     ),
                     weak_bar_skip=(
                         None

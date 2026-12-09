@@ -14,10 +14,30 @@ from decimal import Decimal
 
 from updown.analysis.indicators.bands import closed_above_upper
 from updown.common.domain.instrument import Timeframe
-from updown.decision.portfolio_rules import stop_distance_pct
+from updown.decision.portfolio_rules import OpenRisk, PeerExit, stop_distance_pct
+from updown.marketdata.ingest.timeframes import interval
 from updown.orchestration.walkforward import Session
-from updown.orchestration.walkforward.ledger import Actor, Outcome
+from updown.orchestration.walkforward.ledger import Actor, Outcome, TradeRecord, member_pnl
 from updown.orchestration.walkforward.sealed import SealBreachError
+
+
+def _net_pct(item: TradeRecord) -> Decimal | None:
+    """비용 · 펀딩 뺀 가격 손익 %(배율 안 곱함) — 강제청산은 -100 · 모르면 None (T1275)."""
+    if item.outcome is Outcome.LIQUIDATED:
+        return Decimal(-100)
+    average = item.exit_average
+    if average is None or item.entry <= 0:
+        return None
+    raw = (average - item.entry) * item.direction.sign / item.entry * Decimal(100)
+    return raw - (item.cost_pct + item.funding_pct) * Decimal(100)
+
+
+def _first_stop_pct(item: TradeRecord) -> Decimal | None:
+    """처음 손절까지의 거리 %(β 뒤 `initial_stop` · 없으면 계획 손절) — 손절이 없으면 None."""
+    stop = item.planned_stop if item.initial_stop is None else item.initial_stop
+    if stop <= 0:
+        return None
+    return stop_distance_pct(item.entry, stop)
 
 
 @dataclass(slots=True)
@@ -334,6 +354,157 @@ class SessionBridge:
             pct = stop_distance_pct(item.entry, stop)
             out.append((item.placed_at, item.leverage, Decimal(0) if pct is None else pct))
         return out
+
+    def stop_exits_of(self, leg: str, since: datetime | None = None) -> list[PeerExit]:
+        """그 다리의 닫힌 시스템 매매 — 손절 몰림 셈의 입력 (T1275 · 설계 §3-3 ②).
+
+        Args:
+            leg: 귀속 키.
+            since: 주면 그 시각 이후(포함)에 닫힌 것만 — 문이 창 앞을 안 읽게.
+
+        Returns:
+            (매매 id · 닫힌 시각 · 순 손익 % · 처음 손절 거리 % · 원장 결과가 손절이었나). 사람
+            매매 · 취소는 뺀다.
+
+        Note:
+            순 손익 % = 방향 x 가격 %(반익 · 잠그기 반영 평균 청산가) - (왕복 비용 + 펀딩) % —
+            배율을 안 곱한다. 강제청산은 -100(연구 덤프와 같은 값). 손절 거리 = **처음 손절**(β 뒤 ·
+            `initial_stop`) · 없는 옛 기록은 계획 손절. 둘 다 모르면 None(문이 보류한다).
+        """
+        out: list[PeerExit] = []
+        for item in self.session.ledger.closed:
+            closed = item.closed_at
+            if closed is None or item.actor is not Actor.SYSTEM or item.playbook != leg:
+                continue
+            if since is not None and closed < since:
+                continue
+            out.append(
+                PeerExit(
+                    trade_id=item.trade_id,
+                    leg=leg,
+                    symbol=self.symbol,
+                    closed_at=closed,
+                    net_pct=_net_pct(item),
+                    stop_pct=_first_stop_pct(item),
+                    stop_outcome=item.outcome is Outcome.STOP_LOSS,
+                )
+            )
+        return out
+
+    def open_risks_of(self, leg: str) -> list[OpenRisk]:
+        """그 다리의 보유 중 시스템 매매 위험 재료 — 열린 위험 합의 입력 (T1275 · 설계 §3-4 ②).
+
+        Args:
+            leg: 귀속 키.
+
+        Returns:
+            (매매 id · 허용 노출 · 처음 손절 거리 % · 진입 때 자리 예산). 보유 중(`OPEN`) 시스템
+            매매만 — 대기 주문 · 사람 매매는 뺀다.
+
+        Note:
+            노출 = 문이 허락한 크기(`leverage`) + 문이 허락한 불타기 몫(`add_exposure`) — 체결
+            실측이 아니라 허용 값이다(측정한 엔진의 열린 합이 불타기 뒤 크기를 셌다). 손절 거리는
+            **처음 손절**(β 뒤 · 없는 옛 기록은 계획 손절 · 진입가 기준). 진입 때 예산은
+            `margin_used`(펀드 멤버가 주문 때 적는 예산) — 없으면 None(문이 비 1 로 센다).
+        """
+        return [
+            OpenRisk(
+                trade_id=item.trade_id,
+                exposure=item.leverage + item.add_exposure,
+                stop_pct=_first_stop_pct(item),
+                budget=item.margin_used,
+            )
+            for item in self.session.ledger.records
+            if item.outcome is Outcome.OPEN and item.actor is Actor.SYSTEM and item.playbook == leg
+        ]
+
+    def shadow_extras_of(self, excluded: frozenset[str]) -> list[tuple[str, Decimal | None]] | None:
+        """닫힌 줄인 매매마다 "안 줄였다면" 덧 몫 — 그림자 브레이크의 입력 (T1275 C · 설계 §3-5 ②).
+
+        Args:
+            excluded: 브레이크에서 뺀 다리의 귀속 키들 — 브레이크 원장에 없는 손익이라 그림자에도
+                안 넣는다.
+
+        Returns:
+            (매매 id, 실현 손익 x (1/k - 1) USDT) — 닫힌 시스템 매매 가운데 `risk_cap_k` 가 0 초과
+            1 미만인 것. 손익을 모르면(`margin_used` 없음) 값 None(조정자가 경고하고 안 적는다).
+            원장이 거래소와 갈려 있으면 None(이번엔 안 적고 다음에 차이만 — 매매 id 로 잇는다).
+
+        Note:
+            실현 손익은 걷기(`member_pnl` · 불타기 몫 · 계약 보정 포함)와 같은 값이라 브레이크
+            원장에 들어간 그 매매의 몫과 같다.
+        """
+        if not (self.session.reconciled and self.session.accounting_ok):
+            return None
+        out: list[tuple[str, Decimal | None]] = []
+        for item in self.session.ledger.closed:
+            k = item.risk_cap_k
+            if (
+                k is None
+                or not 0 < k < 1
+                or item.actor is not Actor.SYSTEM
+                or item.playbook in excluded
+            ):
+                continue
+            extra = (
+                None
+                if item.margin_used is None
+                else member_pnl(item) * (Decimal(1) / k - Decimal(1))
+            )
+            out.append((item.trade_id, extra))
+        return out
+
+    def cluster_records_of(self, leg: str, start: datetime, end: datetime) -> list[TradeRecord]:
+        """그 다리의 **든** 시스템 매매 가운데 주문 시각이 `[start, end)` 인 것 (T1275 D).
+
+        Args:
+            leg: 귀속 키.
+            start: 결정 봉 시작.
+            end: 결정 봉 끝.
+
+        Returns:
+            무리 구성원 재료 — 체결된 시스템 매매(보유 중 · 닫힘). 대기 · 취소 · 사람 매매는 뺀다
+            (측정의 무리는 실제로 든 매매다).
+        """
+        return [
+            item
+            for item in self.session.ledger.records
+            if item.playbook == leg
+            and item.actor is Actor.SYSTEM
+            and item.opened_at is not None
+            and item.outcome not in (Outcome.CANCELLED, Outcome.PENDING)
+            and start <= item.placed_at < end
+        ]
+
+    def record_of(self, trade_id: str) -> TradeRecord | None:
+        """그 매매 기록 지금 값 — 없으면 None (T1275 D · 무리 구성원을 다시 볼 때)."""
+        return self.session.ledger.find(trade_id)
+
+    def close_at(self, frame: Timeframe, end: datetime) -> Decimal | None:
+        """그 축에서 `end` 에 **끝난** 봉의 종가 — 받은 봉에서만 (T1275 D · 무리 값 재료).
+
+        Args:
+            frame: 축.
+            end: 봉 끝 시각.
+
+        Returns:
+            종가. 축이 급전에 없거나 그 봉을 아직 못 받았으면 None(무리 판정을 미룬다).
+
+        Note:
+            🔴 받은 봉(`observed`)만 본다 — 형제 판이 아직 그 봉을 못 받았으면 모름이다(미래를
+            보지 않는다 · 봉인 급전은 커서까지라 재현도 같다). 묻는 시각 `end` 는 묻는 판이 이미
+            닫힌 것을 본 시각이라 그 시각에 끝난 봉은 미래가 아니다.
+        """
+        feed = self.session.feed
+        if frame not in feed.timeframes:
+            return None
+        start = end - interval(frame)
+        for bar in reversed(feed.observed(frame)):
+            if bar.ts == start:
+                return bar.close
+            if bar.ts < start:
+                return None
+        return None
 
     def release_breadth(self) -> Decimal | None:
         """브레이크 풀기가 보는 시장 폭 — 러너가 세션에 넣어 둔 값 그대로(모르면 None · T985)."""

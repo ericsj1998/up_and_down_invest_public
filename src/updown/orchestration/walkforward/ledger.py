@@ -597,6 +597,18 @@ class TradeRecord:
 
     몫 크기(`LiveRunner._share_contracts`) · 펀딩 무게가 판 계약을 빼고, 원장 손익 · 평가는 줄마다
     `frac` 몫을 그 `price` 에 판 것으로 센다(`average_with`)."""
+    risk_cap_k: Decimal | None = None
+    """펀드 문의 열린 위험 합 상한이 이 진입을 줄인 비(0 초과 1 미만 · T1275) — 안 줄였으면 None.
+
+    그림자 브레이크가 이 매매가 닫힐 때 "안 줄였다면" 의 손익(실현 x 1/k)을 브레이크 장부에 적는
+    재료다. 손익 · 크기 · 청산에는 안 쓴다. 저장은 `add_json` 덩어리(마이그레이션 없음)."""
+    setup_stop: Decimal | None = None
+    """셋업이 낸 손절가 — 청산선 상한(β)으로 당기기 **전** 값(T1275) · 없으면 None(옛 기록 ·
+    이어받은 포지션).
+
+    무리 단위 청산이 무리 위험(무게 x 셋업 손절 거리)을 잴 때만 읽는다 — 측정이 당기기 전 손절로
+    무리 위험을 셌다(당긴 손절로 재면 위험이 작아져 더 자주 닫힌다). 손익 · 크기 · 손절 집행에는 안
+    쓴다(집행 손절은 `planned_stop`). 저장은 `add_json` 덩어리(마이그레이션 없음)."""
     note: str = ""
 
     @property
@@ -882,6 +894,10 @@ class TradeRecord:
             add_pnl=self.add_pnl,
             # ⭐ T1060 — 잠그기 줄도 옮긴다(닫힌 뒤에도 몫 · 값 · 판 계약이 남게 · 손익이 쓴다).
             locks=self.locks,
+            # ⭐ T1275 — 줄인 비도 옮긴다(닫힐 때 그림자 브레이크가 읽는다 · 빠지면 안 돈다).
+            risk_cap_k=self.risk_cap_k,
+            # ⭐ T1275 — 셋업 손절도 옮긴다(무리 청산이 닫힌 구성원의 무리 위험을 계속 센다).
+            setup_stop=self.setup_stop,
             # 🔴 2026-09-26 (T309 조사) — 보유 중에 쌓인 값도 옮긴다. 빠져 있어서 **청산하는
             #    순간** 펀딩 비용(`funding_pct` · `funding_paid`) · 재레버 실현(`realized_adjust`) ·
             #    실제 수수료(`fee_actual`) · 실제 노출(`filled_leverage`)이 0 으로 돌아갔다 — 봉인
@@ -1323,6 +1339,12 @@ class Ledger:
                 # T820 — 같은 이유로 처음 손절도 잇는다(세션의 옛 참조에는 `add` 가 채운 값이 없다).
                 if record.initial_stop is None and item.initial_stop is not None:
                     record = replace(record, initial_stop=item.initial_stop)
+                # T1275 — 펀드 문이 줄인 비도 같은 까닭으로 잇는다(그림자 브레이크의 재료).
+                if record.risk_cap_k is None and item.risk_cap_k is not None:
+                    record = replace(record, risk_cap_k=item.risk_cap_k)
+                # T1275 — 셋업 손절도 같은 까닭으로 잇는다(무리 청산의 무리 위험 재료).
+                if record.setup_stop is None and item.setup_stop is not None:
+                    record = replace(record, setup_stop=item.setup_stop)
                 self.records[index] = record
                 return
         raise KeyError(f"{record.trade_id} 가 원장에 없다")
