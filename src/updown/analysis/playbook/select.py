@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, fields
 from datetime import date, datetime
 from decimal import Decimal
@@ -27,6 +28,7 @@ import yaml
 from updown.analysis import plugins
 from updown.analysis.playbook import db_source
 from updown.analysis.playbook.types import (
+    REF_REGIME_MULT_NAMES,
     AddOn,
     AnnouncementEntry,
     AtrTrailExit,
@@ -207,19 +209,28 @@ def _regime_source(raw: object, name: str) -> str:
     return value
 
 
-def _conflict(raw: Mapping[str, Any]) -> ConflictRule:
+_CONFLICT_KEYS = frozenset({"family", "at_or_below", "action", "by_direction", "side"})
+
+
+def _conflict(raw: object, name: str) -> ConflictRule:
     """충돌 규칙 한 줄.
+
+    Raises:
+        PlaybookConfigError: 매핑이 아니거나 · 모르는 칸 · 참 · 거짓이 아닌 `by_direction`
+            (T1261 — `action` · `side` 를 오타로 적으면 말없이 기본값이 된다).
 
     Note:
         ⛔ `by_direction` 기본값은 **거짓**이다 — 안 적은 매매법의 판정이 바뀌면
         동결 버전의 비교 대상이 사라진다 (§5.6.2).
     """
+    where = f"{name}.conflicts"
+    body = _known_fields(raw, where, _CONFLICT_KEYS)
     return ConflictRule(
-        family=_enum(Family, raw["family"], "conflicts.family"),
-        at_or_below=_grade(raw["at_or_below"]),
-        action=_enum(ConflictAction, raw.get("action", ConflictAction.RECORD), "conflicts.action"),
-        by_direction=bool(raw.get("by_direction", False)),
-        side=_enum(ConflictSide, raw.get("side", ConflictSide.BOTH), "conflicts.side"),
+        family=_enum(Family, body["family"], "conflicts.family"),
+        at_or_below=_grade(body["at_or_below"]),
+        action=_enum(ConflictAction, body.get("action", ConflictAction.RECORD), "conflicts.action"),
+        by_direction=_top_flag(body, "by_direction", where, False),
+        side=_enum(ConflictSide, body.get("side", ConflictSide.BOTH), "conflicts.side"),
     )
 
 
@@ -294,7 +305,9 @@ def _breadth(body: Mapping[str, object], name: str) -> BreadthCap:
         문은 기본 상한이 없으면 조건부 상한도 안 쓰므로(`SlotGate._cap_at`) 적어 놓고 안 도는
         규칙이 된다.
     """
-    raw = _mapping(body["breadth_cap"], f"{name}.breadth_cap")
+    raw = _known_fields(
+        body["breadth_cap"], f"{name}.breadth_cap", frozenset({"min", "cap", "bars"})
+    )
     try:
         made = BreadthCap(
             min=int(str(raw["min"])),
@@ -326,7 +339,7 @@ def _split_legs(body: Mapping[str, object], name: str) -> bool:
     Raises:
         PlaybookConfigError: 구성원이 둘 미만인데 켠 경우 — 적어 놓고 안 도는 규칙이 된다.
     """
-    wanted = bool(body.get("split_legs", False))
+    wanted = _top_flag(body, "split_legs", name, False)
     if wanted and len(_items(body.get("bundle"), "bundle")) < 2:
         raise PlaybookConfigError(f"{name}.split_legs — bundle 구성원이 둘 이상이어야 한다")
     return wanted
@@ -419,7 +432,7 @@ def entry_limit(raw: object, name: str) -> EntryLimit:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_limit")
+    body = _known_fields(raw, f"{name}.entry_limit", frozenset({"count", "hours"}))
     try:
         return EntryLimit(count=int(body["count"]), hours=int(body["hours"]))
     except (KeyError, TypeError, ValueError) as exc:
@@ -439,7 +452,7 @@ def peer_open_cap(raw: object, name: str) -> PeerOpenCap:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_peer_open_max")
+    body = _known_fields(raw, f"{name}.entry_peer_open_max", frozenset({"leg", "count"}))
     try:
         return PeerOpenCap(leg=str(body["leg"]), count=int(body["count"]))
     except (KeyError, TypeError, ValueError) as exc:
@@ -459,7 +472,7 @@ def peer_open_boost(raw: object, name: str) -> PeerOpenBoost:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_peer_open_boost")
+    body = _known_fields(raw, f"{name}.entry_peer_open_boost", frozenset({"legs", "min", "mult"}))
     try:
         where = f"{name}.entry_peer_open_boost.legs"
         legs = tuple(str(item) for item in _items(body["legs"], where))
@@ -488,6 +501,104 @@ def _declared_body(raw: object, where: str, allowed: frozenset[str]) -> Mapping[
     if extra:
         raise PlaybookConfigError(f"{where} 에 모르는 칸: {sorted(extra)}")
     return body
+
+
+_STORED_DECL: ContextVar[str | None] = ContextVar("_STORED_DECL", default=None)
+"""지금 읽는 선언이 **DB 저장본**이면 그 id — 파일 · API 선언이면 None (T1261)."""
+
+_STORED_WARNED: set[tuple[str, str]] = set()
+"""저장본 경고를 한 번만 남기려고 본 (id, 문구) — 선언은 걸음마다 다시 읽힌다."""
+
+
+def _new_check_failed(message: str, where: str) -> None:
+    """T1261 에서 새로 붙인 검사(하위 칸 · 맨 위 참 · 거짓)에 걸렸다.
+
+    파일 · API 로 들어온 선언은 **멈춘다**(규칙 #8). DB 에 이미 저장된 선언(`load_playbooks` 의
+    `db_source` 줄)은 멈추지 않고 경고 사건 `playbook_stored_legacy_field` 를 한 번 남긴 뒤 옛
+    해석(모르는 칸은 안 읽음 · `bool(값)`)으로 읽는다.
+
+    Args:
+        message: 오류 문구.
+        where: 걸린 자리(경고 사건에 싣는다).
+
+    Raises:
+        PlaybookConfigError: 저장본이 아닌 선언인 경우.
+
+    Note:
+        🔴 저장본을 멈추지 않는 까닭: `load_playbooks` 는 파일과 DB 줄을 **한 번에** 돌려주고
+        세션 · 펀드 · 화면이 전부 이것을 부른다. 이 검사 전에 저장된 줄 하나가 새 검사에 걸려
+        예외가 나면 배포 직후 서버 전체가 선언을 못 읽는다. 저장본은 저장할 때의 검사(그때의
+        `parse_block`)를 이미 지났고, 옛 해석으로 읽으면 판정이 배포 전과 한 글자도 안 바뀐다.
+        새로 넣는 선언(API · 파일)은 새 검사를 다 지나야 한다.
+    """
+    stored = _STORED_DECL.get()
+    if stored is None:
+        raise PlaybookConfigError(message)
+    seen = (stored, message)
+    if seen in _STORED_WARNED:
+        return
+    _STORED_WARNED.add(seen)
+    _logger.warning(
+        "playbook_stored_legacy_field",
+        payload={
+            "playbook_id": stored,
+            "where": where,
+            "problem": message,
+            "note": "DB 저장본이라 멈추지 않고 옛 해석으로 읽었다 — 저장본을 고쳐 넣는다(T1261)",
+        },
+    )
+
+
+def _known_fields(raw: object, where: str, allowed: frozenset[str]) -> Mapping[str, Any]:
+    """하위 칸 매핑을 읽고 모르는 칸을 막는다 — 선택 칸이 있는 옛 하위 칸용 (T1261 ②).
+
+    `_declared_body` 와 같은 검사다. 다른 점은 DB 저장본에서 걸리면 멈추지 않고 경고만 남긴다는
+    것뿐이다(`_new_check_failed`) — 이 검사가 붙기 전에 저장된 선언이 있을 수 있다.
+
+    Args:
+        raw: 선언 값.
+        where: 오류 메시지에 쓸 위치.
+        allowed: 허용 칸 이름.
+
+    Returns:
+        선언 매핑.
+
+    Raises:
+        PlaybookConfigError: 매핑이 아니거나 · (저장본이 아닌데) 모르는 칸이 있는 경우. 선택 칸을
+            오타로 적으면 말없이 기본값이 된다(예: 이평 띠의 `back` 이 빠지면 기울기 띠가
+            거리 띠로).
+    """
+    body = _mapping(raw, where)
+    extra = sorted(set(body) - allowed)
+    if extra:
+        _new_check_failed(f"{where} 에 모르는 칸: {extra} — 허용: {sorted(allowed)}", where)
+    return body
+
+
+def _top_flag(body: Mapping[str, object], key: str, where: str, default: bool) -> bool:
+    """참 · 거짓 칸 — 진짜 YAML 불만 받는다 (T1261 ④).
+
+    Args:
+        body: 선언 매핑.
+        key: 칸 이름.
+        where: 오류 메시지에 쓸 위치(칸 이름 앞).
+        default: 칸이 없을 때 값(지금까지의 기본값 그대로).
+
+    Returns:
+        읽은 값. 칸이 없으면 `default`.
+
+    Raises:
+        PlaybookConfigError: (저장본이 아닌데) 참 · 거짓이 아닌 값 — 따옴표 친 `"false"` 는
+            `bool()` 로 읽으면 **참**이다. 끈 줄 알았던 스위치가 켜진다(규칙 #8). `null` 도
+            막는다(옛 해석은 기본값과 상관없이 거짓이라 뜻이 갈린다).
+    """
+    if key not in body:
+        return default
+    value = body[key]
+    if isinstance(value, bool):
+        return value
+    _new_check_failed(f"{where}.{key} — true · false 여야 한다: {value!r}", f"{where}.{key}")
+    return bool(value)
 
 
 def entry_risk_guard(raw: object, name: str) -> EntryRiskGuard:
@@ -765,7 +876,8 @@ def _ref_band(raw: object, name: str) -> RefReturnBand:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우(빈 띠 · 봉 수 0).
     """
-    body = _mapping(raw, f"{name}.entry_ref_return_band")
+    where = f"{name}.entry_ref_return_band"
+    body = _known_fields(raw, where, frozenset({"bars", "low", "high"}))
     try:
         return RefReturnBand(
             bars=int(str(body["bars"])),
@@ -786,7 +898,7 @@ def _ref_surge(raw: object, name: str) -> RefSurgeCap:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우(일수 0 · 상한 ≤ 0).
     """
-    body = _mapping(raw, f"{name}.entry_ref_surge_cap")
+    body = _known_fields(raw, f"{name}.entry_ref_surge_cap", frozenset({"days", "high"}))
     try:
         return RefSurgeCap(days=int(str(body["days"])), high=Decimal(str(body["high"])))
     except (ArithmeticError, KeyError, ValueError) as exc:
@@ -799,7 +911,7 @@ def _ref_sma_down(raw: object, name: str) -> RefSmaDown:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 1 미만인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_ref_sma_down")
+    body = _known_fields(raw, f"{name}.entry_ref_sma_down", frozenset({"bars", "lag"}))
     try:
         return RefSmaDown(bars=int(str(body["bars"])), lag=int(str(body["lag"])))
     except (ArithmeticError, KeyError, ValueError) as exc:
@@ -813,9 +925,25 @@ def _ref_regime_tilt(raw: object, name: str) -> RefRegimeTilt:
     mults: {안착: "1.5", 되밀림: "0.5"}}`.
 
     Raises:
-        PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
+        PlaybookConfigError: 키가 빠졌거나 · 모르는 칸 · 그 상태에 없는 국면 이름이거나 · 값이 범위
+            밖인 경우(T1261 — 국면 이름을 잘못 적으면 그 배수는 영영 안 쓰이고 늘 1 배다).
     """
-    body = _mapping(raw, f"{name}.entry_ref_regime_tilt")
+    where = f"{name}.entry_ref_regime_tilt"
+    body = _known_fields(
+        raw, where, frozenset({"state", "mults", "pivot", "confirm_days", "lookback_days"})
+    )
+    names = REF_REGIME_MULT_NAMES.get(str(body.get("state")))
+    raw_mults = body.get("mults")
+    if names is not None and isinstance(raw_mults, dict):
+        wrong = sorted(
+            str(k) for k in cast("dict[object, object]", raw_mults) if str(k) not in names
+        )
+        if wrong:
+            _new_check_failed(
+                f"{where}.mults 에 그 상태({body['state']})에 없는 국면 이름: {wrong} — "
+                f"가능: {sorted(names)}",
+                f"{where}.mults",
+            )
     try:
         mults = _mapping(body["mults"], f"{name}.entry_ref_regime_tilt.mults")
         return RefRegimeTilt(
@@ -837,17 +965,22 @@ def _ref_dist_tilt(raw: object, name: str) -> RefDistTilt:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_ref_dist_tilt")
+    where = f"{name}.entry_ref_dist_tilt"
+    body = _known_fields(raw, where, frozenset({"days", "bands"}))
     try:
-        bands = tuple(
-            RefDistBand(
-                mult=Decimal(str(_mapping(b, f"{name}.entry_ref_dist_tilt.bands")["mult"])),
-                low=None if b.get("low") is None else Decimal(str(b["low"])),
-                high=None if b.get("high") is None else Decimal(str(b["high"])),
+        bands: list[RefDistBand] = []
+        for b in cast("list[object]", body["bands"]):
+            band = _known_fields(b, f"{where}.bands", frozenset({"mult", "low", "high"}))
+            bands.append(
+                RefDistBand(
+                    mult=Decimal(str(band["mult"])),
+                    low=None if band.get("low") is None else Decimal(str(band["low"])),
+                    high=None if band.get("high") is None else Decimal(str(band["high"])),
+                )
             )
-            for b in cast("list[dict[str, Any]]", body["bands"])
-        )
-        return RefDistTilt(days=int(str(body["days"])), bands=bands)
+        return RefDistTilt(days=int(str(body["days"])), bands=tuple(bands))
+    except PlaybookConfigError:
+        raise
     except (ArithmeticError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise PlaybookConfigError(f"{name}.entry_ref_dist_tilt — {exc}") from exc
 
@@ -860,7 +993,7 @@ def _ref_vol_off(raw: object, name: str) -> RefVolOff:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_ref_vol_off")
+    body = _known_fields(raw, f"{name}.entry_ref_vol_off", frozenset({"days", "min_pct"}))
     try:
         return RefVolOff(days=int(str(body["days"])), min_pct=Decimal(str(body["min_pct"])))
     except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
@@ -875,7 +1008,9 @@ def _ref_vol_rank(raw: object, name: str) -> RefVolRank:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_ref_vol_rank")
+    body = _known_fields(
+        raw, f"{name}.entry_ref_vol_rank", frozenset({"days", "window", "min_rank"})
+    )
     try:
         return RefVolRank(
             days=int(str(body["days"])),
@@ -894,7 +1029,7 @@ def _rel_lag(raw: object, name: str) -> RelLag:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_rel_lag")
+    body = _known_fields(raw, f"{name}.entry_rel_lag", frozenset({"days", "max_gap"}))
     try:
         return RelLag(days=int(str(body["days"])), max_gap=Decimal(str(body["max_gap"])))
     except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
@@ -910,7 +1045,11 @@ def _washed(raw: object, name: str) -> WashedRule:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_washed")
+    body = _known_fields(
+        raw,
+        f"{name}.entry_washed",
+        frozenset({"ref_days", "breadth_ma", "breadth_below", "lag_days", "lag_rank_days", "need"}),
+    )
     try:
         return WashedRule(
             ref_days=int(str(body["ref_days"])),
@@ -932,7 +1071,7 @@ def _event_window(raw: object, name: str) -> EventWindow:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_event_window")
+    body = _known_fields(raw, f"{name}.entry_event_window", frozenset({"hours", "kinds"}))
     try:
         kinds = body["kinds"]
         if not isinstance(kinds, list):
@@ -1189,7 +1328,7 @@ def _trail_after_r(raw: object, name: str) -> TrailAfterR:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.trail_after_r")
+    body = _known_fields(raw, f"{name}.trail_after_r", frozenset({"r", "bars"}))
     try:
         return TrailAfterR(r=Decimal(str(body["r"])), bars=int(str(body["bars"])))
     except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
@@ -1202,7 +1341,7 @@ def _early_entry(raw: object, name: str) -> EarlyEntry:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.early_entry")
+    body = _known_fields(raw, f"{name}.early_entry", frozenset({"minute"}))
     try:
         return EarlyEntry(minute=int(str(body["minute"])))
     except (ArithmeticError, KeyError, ValueError) as exc:
@@ -1215,7 +1354,7 @@ def _ref_vol_pct(raw: object, name: str) -> RefVolPct:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_ref_vol_pct")
+    body = _known_fields(raw, f"{name}.entry_ref_vol_pct", frozenset({"bars", "rank", "low"}))
     try:
         return RefVolPct(
             bars=int(str(body["bars"])),
@@ -1244,7 +1383,7 @@ def _add_on(raw: object, name: str, *, full_ride: bool = True) -> AddOn:
     """
     if not full_ride:
         raise PlaybookConfigError(f"{name}.add_on — 불타기는 반익 없는(full_ride) 매매법에만 켠다")
-    body = _mapping(raw, f"{name}.add_on")
+    body = _known_fields(raw, f"{name}.add_on", frozenset({"confirm_pct", "frac"}))
     try:
         return AddOn(
             confirm_pct=Decimal(str(body["confirm_pct"])),
@@ -1272,7 +1411,7 @@ def quiet_add(raw: object, name: str, *, full_ride: bool = True) -> QuietAdd:
         raise PlaybookConfigError(
             f"{name}.quiet_add — 더 싣기는 반익 없는(full_ride) 매매법에만 켠다"
         )
-    body = _mapping(raw, f"{name}.quiet_add")
+    body = _known_fields(raw, f"{name}.quiet_add", frozenset({"vol_ratio", "frac"}))
     try:
         return QuietAdd(
             vol_ratio=Decimal(str(body["vol_ratio"])),
@@ -1295,7 +1434,11 @@ def depth_tilt(raw: object, name: str) -> DepthTilt:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.depth_tilt")
+    body = _known_fields(
+        raw,
+        f"{name}.depth_tilt",
+        frozenset({"low", "high", "down", "up", "bb_period", "bb_k", "atr_period"}),
+    )
     try:
         return DepthTilt(
             low=Decimal(str(body["low"])),
@@ -1308,6 +1451,10 @@ def depth_tilt(raw: object, name: str) -> DepthTilt:
         )
     except (ArithmeticError, KeyError, TypeError, ValueError) as exc:
         raise PlaybookConfigError(f"{name}.depth_tilt — {exc}") from exc
+
+
+_SMA_TILT_KEYS = frozenset({"timeframe", "period", "mult", "back", "low", "high"})
+_BAR_TILT_KEYS = frozenset({"timeframe", "feature", "mult", "period", "low", "high"})
 
 
 def sma_tilts(raw: object, name: str) -> tuple[SmaTilt, ...]:
@@ -1329,7 +1476,7 @@ def sma_tilts(raw: object, name: str) -> tuple[SmaTilt, ...]:
         raise PlaybookConfigError(f"{name}.sma_tilts 는 목록이다: {raw!r}")
     out: list[SmaTilt] = []
     for k, item in enumerate(cast("list[object]", raw)):
-        body = _mapping(item, f"{name}.sma_tilts[{k}]")
+        body = _known_fields(item, f"{name}.sma_tilts[{k}]", _SMA_TILT_KEYS)
         try:
             out.append(
                 SmaTilt(
@@ -1367,7 +1514,7 @@ def bar_tilts(raw: object, name: str) -> tuple[BarTilt, ...]:
         raise PlaybookConfigError(f"{name}.bar_tilts 는 목록이다: {raw!r}")
     out: list[BarTilt] = []
     for k, item in enumerate(cast("list[object]", raw)):
-        body = _mapping(item, f"{name}.bar_tilts[{k}]")
+        body = _known_fields(item, f"{name}.bar_tilts[{k}]", _BAR_TILT_KEYS)
         try:
             out.append(
                 BarTilt(
@@ -1462,7 +1609,9 @@ def size_windows(raw: object, name: str) -> DateWindows:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 날짜 · 값이 말이 안 되는 경우.
     """
-    body = _mapping(raw, f"{name}.size_windows")
+    body = _known_fields(
+        raw, f"{name}.size_windows", frozenset({"mult", "windows", "evaluated_through"})
+    )
     try:
         spans: object = body["windows"]
         if not isinstance(spans, list):
@@ -1504,7 +1653,7 @@ def new_high_tilt(raw: object, name: str) -> NewHighTilt:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.new_high_tilt")
+    body = _known_fields(raw, f"{name}.new_high_tilt", frozenset({"days", "on", "off"}))
     try:
         return NewHighTilt(
             days=int(body["days"]),
@@ -1521,7 +1670,9 @@ def _vol_target(raw: object, name: str) -> VolTarget:
     Raises:
         PlaybookConfigError: 키가 빠졌거나 값이 범위 밖인 경우.
     """
-    body = _mapping(raw, f"{name}.entry_vol_target")
+    body = _known_fields(
+        raw, f"{name}.entry_vol_target", frozenset({"scale", "days", "low", "high"})
+    )
     try:
         return VolTarget(
             scale=Decimal(str(body["scale"])),
@@ -1624,7 +1775,11 @@ def _atr_trail_exit(body: Mapping[str, object], name: str) -> AtrTrailExit | Non
         raise PlaybookConfigError(
             f"{name}.trail_exit_atr_long — {{timeframe, period, mult}} 꼴이어야 한다"
         )
-    spec = cast("Mapping[str, object]", raw)
+    spec = _known_fields(
+        dict(cast("Mapping[str, object]", raw)),
+        f"{name}.trail_exit_atr_long",
+        frozenset({"timeframe", "period", "mult"}),
+    )
     try:
         return AtrTrailExit(
             timeframe=Timeframe(str(spec["timeframe"])),
@@ -1694,33 +1849,44 @@ def _load_file(target: Path) -> list[Playbook]:
     return _parse_declared(declared)
 
 
-def parse_block(name: str, raw_body: object) -> Playbook:
+def parse_block(name: str, raw_body: object, *, stored: bool = False) -> Playbook:
     """선언 블록 하나(YAML 의 `playbooks.<name>` 값과 같은 모양)를 플레이북으로 (T349).
 
     Args:
         name: 플레이북 id.
         raw_body: 블록(매핑). DB 선언 · API 검증이 파일과 **같은 파서**로 읽으려고 연 문.
+        stored: DB 에 **이미 저장된** 선언을 되읽는가. 참이면 T1261 에서 새로 붙인 검사(하위 칸 ·
+            맨 위 참 · 거짓)에 걸려도 멈추지 않고 경고 사건을 남긴 뒤 옛 해석으로 읽는다
+            (`_new_check_failed`). 새로 넣는 선언(API 검증)은 거짓 그대로 둔다.
 
     Returns:
         플레이북.
 
     Raises:
-        PlaybookConfigError: 모르는 키 · 빠진 키 · 값 모양이 틀린 경우 — 파일과 같은 기준.
+        PlaybookConfigError: 모르는 키 · 빠진 키 · 값 모양이 틀린 경우 — 파일과 같은 기준
+            (`stored` 일 때 T1261 새 검사만 경고로 낮춘다 · 그 전부터 있던 검사는 그대로 멈춘다).
     """
-    return _parse_declared({name: raw_body})[0]
+    token = _STORED_DECL.set(str(name) if stored else None)
+    try:
+        return _parse_declared({name: raw_body})[0]
+    finally:
+        _STORED_DECL.reset(token)
 
 
 def _parse_declared(declared: object) -> list[Playbook]:
     """`playbooks` 매핑 전부를 선언 순서대로 읽는다 — 파일 · DB 가 같은 길을 탄다."""
     out: list[Playbook] = []
     for name, raw_body in _mapping(declared, "playbooks").items():
-        body = _mapping(raw_body, f"playbooks.{name}")
+        where = f"playbooks.{name}"
+        body = _mapping(raw_body, where)
         unknown = sorted(set(body) - _KNOWN_KEYS)
         if unknown:
             raise PlaybookConfigError(
                 f"playbooks.{name} 에 모르는 키가 있다: {unknown} — 조용히 무시하면 선언한 규칙이 "
                 f"안 도는 채로 측정이 돈다. 허용: {sorted(_KNOWN_KEYS)}"
             )
+        # T1261 ④ — 맨 위 참 · 거짓 칸은 진짜 불만 받는다(`bool("false")` 는 참이다).
+        full_ride = _top_flag(body, "full_ride", where, False)
         try:
             out.append(
                 Playbook(
@@ -1745,7 +1911,7 @@ def _parse_declared(declared: object) -> list[Playbook]:
                     ),
                     setups=tuple(str(setup) for setup in _items(body.get("setups"), "setups")),
                     conflicts=tuple(
-                        _conflict(_mapping(rule, "conflicts"))
+                        _conflict(rule, where)
                         for rule in _items(body.get("conflicts"), "conflicts")
                     ),
                     backtest_note=str(body.get("backtest_note", "")),
@@ -1759,13 +1925,13 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         else Decimal(str(body["alt_leverage"]))
                     ),
                     # ⛔ 기본값 거짓 — 안 적은 동결 버전의 판정이 바뀌면 안 된다 (§5.6.2).
-                    guard_holdings=bool(body.get("guard_holdings", False)),
-                    trail_stops=bool(body.get("trail_stops", False)),
-                    hold_while_trend=bool(body.get("hold_while_trend", False)),
-                    needs_delta=bool(body.get("needs_delta", False)),
-                    venue_bars=_positive_int(body, "venue_bars", f"playbooks.{name}"),
-                    hold_level=bool(body.get("hold_level", False)),
-                    ratchet_boxes=bool(body.get("ratchet_boxes", False)),
+                    guard_holdings=_top_flag(body, "guard_holdings", where, False),
+                    trail_stops=_top_flag(body, "trail_stops", where, False),
+                    hold_while_trend=_top_flag(body, "hold_while_trend", where, False),
+                    needs_delta=_top_flag(body, "needs_delta", where, False),
+                    venue_bars=_positive_int(body, "venue_bars", where),
+                    hold_level=_top_flag(body, "hold_level", where, False),
+                    ratchet_boxes=_top_flag(body, "ratchet_boxes", where, False),
                     trail_ma=(None if body.get("trail_ma") is None else int(body["trail_ma"])),
                     trail_pad_atr=(
                         None
@@ -1801,19 +1967,19 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         if body.get("high_exit_short") is None
                         else int(body["high_exit_short"])
                     ),
-                    entry_off=bool(body.get("entry_off", False)),
+                    entry_off=_top_flag(body, "entry_off", where, False),
                     breakeven_after_r=(
                         None
                         if body.get("breakeven_after_r") is None
                         else Decimal(str(body["breakeven_after_r"]))
                     ),
-                    trail_exit_atr_long=_atr_trail_exit(body, f"playbooks.{name}"),
+                    trail_exit_atr_long=_atr_trail_exit(body, where),
                     band_exit_after_r=(
                         None
                         if body.get("band_exit_after_r") is None
-                        else band_exit_after_r(body["band_exit_after_r"], f"playbooks.{name}")
+                        else band_exit_after_r(body["band_exit_after_r"], where)
                     ),
-                    take_profit_r=_positive_decimal(body, "take_profit_r", f"playbooks.{name}"),
+                    take_profit_r=_positive_decimal(body, "take_profit_r", where),
                     trail_exit_pct_long=(
                         None
                         if body.get("trail_exit_pct_long") is None
@@ -1822,95 +1988,95 @@ def _parse_declared(declared: object) -> list[Playbook]:
                     macd_exit_below_long=(
                         None
                         if body.get("macd_exit_below_long") is None
-                        else bool(body["macd_exit_below_long"])
+                        else _top_flag(body, "macd_exit_below_long", where, False)
                     ),
                     macd_exit_above_short=(
                         None
                         if body.get("macd_exit_above_short") is None
-                        else bool(body["macd_exit_above_short"])
+                        else _top_flag(body, "macd_exit_above_short", where, False)
                     ),
                     entry_ref_return_band=(
                         None
                         if body.get("entry_ref_return_band") is None
-                        else _ref_band(body["entry_ref_return_band"], f"playbooks.{name}")
+                        else _ref_band(body["entry_ref_return_band"], where)
                     ),
                     entry_ref_surge_cap=(
                         None
                         if body.get("entry_ref_surge_cap") is None
-                        else _ref_surge(body["entry_ref_surge_cap"], f"playbooks.{name}")
+                        else _ref_surge(body["entry_ref_surge_cap"], where)
                     ),
                     entry_ref_sma_down=(
                         None
                         if body.get("entry_ref_sma_down") is None
-                        else _ref_sma_down(body["entry_ref_sma_down"], f"playbooks.{name}")
+                        else _ref_sma_down(body["entry_ref_sma_down"], where)
                     ),
                     entry_ref_vol_pct=(
                         None
                         if body.get("entry_ref_vol_pct") is None
-                        else _ref_vol_pct(body["entry_ref_vol_pct"], f"playbooks.{name}")
+                        else _ref_vol_pct(body["entry_ref_vol_pct"], where)
                     ),
                     entry_ref_dist_tilt=(
                         None
                         if body.get("entry_ref_dist_tilt") is None
-                        else _ref_dist_tilt(body["entry_ref_dist_tilt"], f"playbooks.{name}")
+                        else _ref_dist_tilt(body["entry_ref_dist_tilt"], where)
                     ),
                     entry_ref_vol_off=(
                         None
                         if body.get("entry_ref_vol_off") is None
-                        else _ref_vol_off(body["entry_ref_vol_off"], f"playbooks.{name}")
+                        else _ref_vol_off(body["entry_ref_vol_off"], where)
                     ),
                     entry_ref_vol_rank=(
                         None
                         if body.get("entry_ref_vol_rank") is None
-                        else _ref_vol_rank(body["entry_ref_vol_rank"], f"playbooks.{name}")
+                        else _ref_vol_rank(body["entry_ref_vol_rank"], where)
                     ),
                     entry_rel_lag=(
                         None
                         if body.get("entry_rel_lag") is None
-                        else _rel_lag(body["entry_rel_lag"], f"playbooks.{name}")
+                        else _rel_lag(body["entry_rel_lag"], where)
                     ),
                     entry_washed=(
                         None
                         if body.get("entry_washed") is None
-                        else _washed(body["entry_washed"], f"playbooks.{name}")
+                        else _washed(body["entry_washed"], where)
                     ),
                     entry_event_window=(
                         None
                         if body.get("entry_event_window") is None
-                        else _event_window(body["entry_event_window"], f"playbooks.{name}")
+                        else _event_window(body["entry_event_window"], where)
                     ),
                     entry_ranked_breadth=(
                         None
                         if body.get("entry_ranked_breadth") is None
-                        else ranked_breadth(body["entry_ranked_breadth"], f"playbooks.{name}")
+                        else ranked_breadth(body["entry_ranked_breadth"], where)
                     ),
                     trail_after_r=(
                         None
                         if body.get("trail_after_r") is None
-                        else _trail_after_r(body["trail_after_r"], f"playbooks.{name}")
+                        else _trail_after_r(body["trail_after_r"], where)
                     ),
                     entry_ref_regime_tilt=(
                         None
                         if body.get("entry_ref_regime_tilt") is None
-                        else _ref_regime_tilt(body["entry_ref_regime_tilt"], f"playbooks.{name}")
+                        else _ref_regime_tilt(body["entry_ref_regime_tilt"], where)
                     ),
                     early_entry=(
                         None
                         if body.get("early_entry") is None
-                        else _early_entry(body["early_entry"], f"playbooks.{name}")
+                        else _early_entry(body["early_entry"], where)
                     ),
                     entry_vol_target=(
                         None
                         if body.get("entry_vol_target") is None
-                        else _vol_target(body["entry_vol_target"], f"playbooks.{name}")
+                        else _vol_target(body["entry_vol_target"], where)
                     ),
                     add_on=(
                         None
                         if body.get("add_on") is None
                         else _add_on(
                             body["add_on"],
-                            f"playbooks.{name}",
-                            full_ride=bool(body.get("full_ride", False)),
+                            where,
+                            full_ride=full_ride,
                         )
                     ),
                     quiet_add=(
@@ -1918,8 +2084,8 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         if body.get("quiet_add") is None
                         else quiet_add(
                             body["quiet_add"],
-                            f"playbooks.{name}",
-                            full_ride=bool(body.get("full_ride", False)),
+                            where,
+                            full_ride=full_ride,
                         )
                     ),
                     open_bar_add=(
@@ -1927,8 +2093,8 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         if body.get("open_bar_add") is None
                         else open_bar_add(
                             body["open_bar_add"],
-                            f"playbooks.{name}",
-                            full_ride=bool(body.get("full_ride", False)),
+                            where,
+                            full_ride=full_ride,
                         )
                     ),
                     market_lock=(
@@ -1936,8 +2102,8 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         if body.get("market_lock") is None
                         else market_lock(
                             body["market_lock"],
-                            f"playbooks.{name}",
-                            full_ride=bool(body.get("full_ride", False)),
+                            where,
+                            full_ride=full_ride,
                         )
                     ),
                     coin_locks=(
@@ -1945,136 +2111,128 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         if body.get("coin_locks") is None
                         else coin_locks(
                             body["coin_locks"],
-                            f"playbooks.{name}",
-                            full_ride=bool(body.get("full_ride", False)),
+                            where,
+                            full_ride=full_ride,
                         )
                     ),
                     new_high_tilt=(
                         None
                         if body.get("new_high_tilt") is None
-                        else new_high_tilt(body["new_high_tilt"], f"playbooks.{name}")
+                        else new_high_tilt(body["new_high_tilt"], where)
                     ),
                     depth_tilt=(
                         None
                         if body.get("depth_tilt") is None
-                        else depth_tilt(body["depth_tilt"], f"playbooks.{name}")
+                        else depth_tilt(body["depth_tilt"], where)
                     ),
                     sma_tilts=(
-                        ()
-                        if body.get("sma_tilts") is None
-                        else sma_tilts(body["sma_tilts"], f"playbooks.{name}")
+                        () if body.get("sma_tilts") is None else sma_tilts(body["sma_tilts"], where)
                     ),
                     bar_tilts=(
-                        ()
-                        if body.get("bar_tilts") is None
-                        else bar_tilts(body["bar_tilts"], f"playbooks.{name}")
+                        () if body.get("bar_tilts") is None else bar_tilts(body["bar_tilts"], where)
                     ),
                     room_tilt=(
                         None
                         if body.get("room_tilt") is None
-                        else room_tilt(body["room_tilt"], f"playbooks.{name}")
+                        else room_tilt(body["room_tilt"], where)
                     ),
                     same_bar_rank=(
                         None
                         if body.get("same_bar_rank") is None
-                        else same_bar_rank(body["same_bar_rank"], f"playbooks.{name}")
+                        else same_bar_rank(body["same_bar_rank"], where)
                     ),
                     size_windows=(
                         None
                         if body.get("size_windows") is None
-                        else size_windows(body["size_windows"], f"playbooks.{name}")
+                        else size_windows(body["size_windows"], where)
                     ),
-                    fresh_close_hours=_positive_int(body, "fresh_close_hours", f"playbooks.{name}"),
-                    fresh_close_minutes=_positive_int(
-                        body, "fresh_close_minutes", f"playbooks.{name}"
-                    ),
-                    fresh_close_off=_fresh_close_off(body, f"playbooks.{name}"),
+                    fresh_close_hours=_positive_int(body, "fresh_close_hours", where),
+                    fresh_close_minutes=_positive_int(body, "fresh_close_minutes", where),
+                    fresh_close_off=_fresh_close_off(body, where),
                     entry_limit=(
                         None
                         if body.get("entry_limit") is None
-                        else entry_limit(body["entry_limit"], f"playbooks.{name}")
+                        else entry_limit(body["entry_limit"], where)
                     ),
                     entry_peer_open_max=(
                         None
                         if body.get("entry_peer_open_max") is None
-                        else peer_open_cap(body["entry_peer_open_max"], f"playbooks.{name}")
+                        else peer_open_cap(body["entry_peer_open_max"], where)
                     ),
                     entry_peer_open_boost=(
                         None
                         if body.get("entry_peer_open_boost") is None
-                        else peer_open_boost(body["entry_peer_open_boost"], f"playbooks.{name}")
+                        else peer_open_boost(body["entry_peer_open_boost"], where)
                     ),
                     entry_risk_guard=(
                         None
                         if body.get("entry_risk_guard") is None
-                        else entry_risk_guard(body["entry_risk_guard"], f"playbooks.{name}")
+                        else entry_risk_guard(body["entry_risk_guard"], where)
                     ),
                     cluster_risk_cap=(
                         None
                         if body.get("cluster_risk_cap") is None
-                        else cluster_risk_cap(body["cluster_risk_cap"], f"playbooks.{name}")
+                        else cluster_risk_cap(body["cluster_risk_cap"], where)
                     ),
                     episode_cap=(
                         None
                         if body.get("episode_cap") is None
-                        else episode_cap(body["episode_cap"], f"playbooks.{name}")
+                        else episode_cap(body["episode_cap"], where)
                     ),
                     rest_after_peer_stops=(
                         None
                         if body.get("rest_after_peer_stops") is None
-                        else rest_after_peer_stops(
-                            body["rest_after_peer_stops"], f"playbooks.{name}"
-                        )
+                        else rest_after_peer_stops(body["rest_after_peer_stops"], where)
                     ),
                     open_risk_cap=(
                         None
                         if body.get("open_risk_cap") is None
-                        else open_risk_cap(body["open_risk_cap"], f"playbooks.{name}")
+                        else open_risk_cap(body["open_risk_cap"], where)
                     ),
                     cluster_exit=(
                         None
                         if body.get("cluster_exit") is None
-                        else cluster_exit(body["cluster_exit"], f"playbooks.{name}")
+                        else cluster_exit(body["cluster_exit"], where)
                     ),
                     weak_bar_skip=(
                         None
                         if body.get("weak_bar_skip") is None
-                        else weak_bar_skip(body["weak_bar_skip"], f"playbooks.{name}")
+                        else weak_bar_skip(body["weak_bar_skip"], where)
                     ),
-                    entry_exposure_cap=_entry_exposure_cap(body, f"playbooks.{name}"),
-                    entry_fund_dd_max=_fund_dd_max(body, f"playbooks.{name}"),
-                    max_hold_bars=_positive_int(body, "max_hold_bars", f"playbooks.{name}"),
-                    size_mult_power=_size_mult_power(body, f"playbooks.{name}"),
+                    entry_exposure_cap=_entry_exposure_cap(body, where),
+                    entry_fund_dd_max=_fund_dd_max(body, where),
+                    max_hold_bars=_positive_int(body, "max_hold_bars", where),
+                    size_mult_power=_size_mult_power(body, where),
                     entry_ref_ma_gate=(
                         None
                         if body.get("entry_ref_ma_gate") is None
                         else int(body["entry_ref_ma_gate"])
                     ),
                     bundle=tuple(str(x) for x in _items(body.get("bundle"), "bundle")),
-                    split_legs=_split_legs(body, f"playbooks.{name}"),
-                    share_same_side=bool(body.get("share_same_side", False)),
+                    split_legs=_split_legs(body, where),
+                    share_same_side=_top_flag(body, "share_same_side", where, False),
                     yield_to=tuple(str(x) for x in _items(body.get("yield_to"), "yield_to")),
                     entry_announcement=(
                         None
                         if body.get("entry_announcement") is None
-                        else announcement_entry(body["entry_announcement"], f"playbooks.{name}")
+                        else announcement_entry(body["entry_announcement"], where)
                     ),
-                    drawdown_isolated=bool(body.get("drawdown_isolated", False)),
+                    drawdown_isolated=_top_flag(body, "drawdown_isolated", where, False),
                     engine=None if body.get("engine") is None else str(body["engine"]),
-                    engine_settings=_engine_settings(body, f"playbooks.{name}"),
-                    legs_revision=_positive_int(body, "legs_revision", f"playbooks.{name}"),
+                    engine_settings=_engine_settings(body, where),
+                    legs_revision=_positive_int(body, "legs_revision", where),
                     universe=None if body.get("universe") is None else str(body["universe"]),
                     superseded_by=(
                         None if body.get("superseded_by") is None else str(body["superseded_by"])
                     ),
-                    leg_exposure=_leg_exposure(body, f"playbooks.{name}"),
-                    leg_slots=_positive_int(body, "leg_slots", f"playbooks.{name}"),
+                    leg_exposure=_leg_exposure(body, where),
+                    leg_slots=_positive_int(body, "leg_slots", where),
                     risk_pct=(
                         None if body.get("risk_pct") is None else Decimal(str(body["risk_pct"]))
                     ),
-                    relever=bool(body.get("relever", False)),
+                    relever=_top_flag(body, "relever", where, False),
                     relever_band=Decimal(str(body.get("relever_band", "0.05"))),
-                    relever_grow=bool(body.get("relever_grow", True)),
+                    relever_grow=_top_flag(body, "relever_grow", where, True),
                     maker_exit_bars=int(body.get("maker_exit_bars", 0)),
                     maker_exit_offset=Decimal(str(body.get("maker_exit_offset", "0"))),
                     funding_cap=(
@@ -2087,19 +2245,19 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         if body.get("short_size_mult") is None
                         else Decimal(str(body["short_size_mult"]))
                     ),
-                    flip_on_turn=bool(body.get("flip_on_turn", False)),
-                    full_ride=bool(body.get("full_ride", False)),
-                    hold_through_turn=bool(body.get("hold_through_turn", False)),
-                    flat_at_close=bool(body.get("flat_at_close", False)),
+                    flip_on_turn=_top_flag(body, "flip_on_turn", where, False),
+                    full_ride=full_ride,
+                    hold_through_turn=_top_flag(body, "hold_through_turn", where, False),
+                    flat_at_close=_top_flag(body, "flat_at_close", where, False),
                     stop_mode=_stop_mode(body.get("stop_mode", "close"), name),
                     long_gate=_short_gate(body.get("long_gate", "none"), name),
                     short_gate=_short_gate(body.get("short_gate", "none"), name),
-                    listed=bool(body.get("listed", False)),
-                    recommended=bool(body.get("recommended", False)),
+                    listed=_top_flag(body, "listed", where, False),
+                    recommended=_top_flag(body, "recommended", where, False),
                     leverage=(
                         None if body.get("leverage") is None else Decimal(str(body["leverage"]))
                     ),
-                    consec_cut=bool(body.get("consec_cut", False)),
+                    consec_cut=_top_flag(body, "consec_cut", where, False),
                     slots=int(body.get("slots", 0) or 0),
                     notional_cap=(
                         None
@@ -2107,24 +2265,22 @@ def _parse_declared(declared: object) -> list[Playbook]:
                         else Decimal(str(body["notional_cap"]))
                     ),
                     halt_after_stops=int(body.get("halt_after_stops", 0) or 0),
-                    notional_fit=bool(body.get("notional_fit", False)),
+                    notional_fit=_top_flag(body, "notional_fit", where, False),
                     drawdown_brake=(
                         None
                         if body.get("drawdown_brake") is None
                         else _brake(
                             body["drawdown_brake"],
-                            f"playbooks.{name}",
+                            where,
                             breadth_declared=body.get("breadth_cap") is not None,
                         )
                     ),
                     breadth_cap=(
-                        None
-                        if body.get("breadth_cap") is None
-                        else _breadth(body, f"playbooks.{name}")
+                        None if body.get("breadth_cap") is None else _breadth(body, where)
                     ),
                     label=str(body.get("label", "") or ""),
                     short_label=str(body.get("short_label", "") or ""),
-                    flip_on_opposite=bool(body.get("flip_on_opposite", False)),
+                    flip_on_opposite=_top_flag(body, "flip_on_opposite", where, False),
                     regime_source=_regime_source(body.get("regime_source", "trend"), name),
                 )
             )
@@ -2371,7 +2527,9 @@ def load_playbooks(path: Path | None = None) -> tuple[Playbook, ...]:
                     payload={"playbook_id": row.playbook_id, "file": str(seen[row.playbook_id])},
                 )
                 continue
-            out.append(parse_block(row.playbook_id, row.body))
+            # T1261 — 저장본은 새 검사(하위 칸 · 참 · 거짓)에 걸려도 멈추지 않는다(경고 사건).
+            #   세션 · 펀드 · 화면이 다 이 함수를 부른다 — 옛 저장본 한 줄이 서버를 세우면 안 된다.
+            out.append(parse_block(row.playbook_id, row.body, stored=True))
             seen[row.playbook_id] = Path("<db>")
     return tuple(out)
 

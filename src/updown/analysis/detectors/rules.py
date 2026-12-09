@@ -23,8 +23,18 @@ YAML 은 변경이 **커밋으로 남아** 누가·언제·왜가 보이고, 커
 `config/rules/order_block.yml` 처럼 룰마다 파일을 둔다. 그래야 "탐지 파일 1개 + 레지스트리
 1줄"(§4.3.1)과 대칭이 맞고, PR diff 가 어느 룰을 건드렸는지 바로 보인다. 파일명과
 `rule_id` 가 다르면 거부한다 — 복사해서 만들다 `rule_id` 를 안 바꾸는 실수를 잡는다.
+
+## `params:` 안의 키도 로드할 때 맞댄다 (T1261)
+
+탐지기는 `p.as_int("키", 기본값)` 꼴로 읽고, 키가 없으면 코드 기본값으로 돈다. 그래서 키를
+**잘못 적으면** 오류 없이 기본값이 되고, 그 기본값 여럿이 "0 = 문 없음" 이다(손절 폭 하한 ·
+돌파 깊이 문 · 재진입 쉼 등). 탐지 모듈마다 읽는 키를 `PARAM_KEYS` 로 한 곳에 적게 하고, 로드할
+때 그 목록(+ 세션이 읽는 집행 칸 `SESSION_PARAM_KEYS`) 밖의 키는 멈춘다 — 맨 위 키를 막던 것과
+같은 이유다. 목록과 탐지기가 실제로 읽는 키가 어긋나면 `tests/test_rule_param_keys.py` 가 잡는다.
 """
 
+import functools
+import importlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -34,7 +44,7 @@ from typing import cast
 import yaml
 
 from updown.analysis import plugins
-from updown.analysis.detectors.base import ParamValue, RuleParams
+from updown.analysis.detectors.base import DetectorFactory, ParamValue, RuleParams
 from updown.common.domain.instrument import Bucket
 
 DEFAULT_RULES_DIR = plugins.DEFAULT_RULES_DIR
@@ -42,6 +52,18 @@ DEFAULT_RULES_DIR = plugins.DEFAULT_RULES_DIR
 
 _ALLOWED_KEYS = frozenset({"rule_id", "version", "enabled", "buckets", "params"})
 _REQUIRED_KEYS = frozenset({"rule_id", "version", "buckets"})
+
+SESSION_PARAM_KEYS = frozenset(
+    {"limit_entry", "limit_legs", "post_only", "shallow_entry", "recheck_after_shift"}
+)
+"""탐지기가 아니라 **세션**(`apps/api/walkforward.py` 의 `*_from_rules`)이 룰 파일에서 읽는 집행 칸.
+
+어느 룰에나 적을 수 있다 — 세션이 플레이북의 셋업 룰들에서 이 칸을 찾는다. 이 칸들도 오타면 말없이
+"끔" 이 되므로 아무 키나 받는 대신 여기 적은 이름만 받는다 (T1261).
+"""
+
+PARAM_KEYS_ATTR = "PARAM_KEYS"
+"""탐지 모듈이 읽는 룰 키를 적는 모듈 상수의 이름 (`base.ParamKeys` 꼴)."""
 
 
 class RuleConfigError(ValueError):
@@ -142,19 +164,72 @@ def _coerce(value: object, rule_id: str, key: str) -> ParamValue:
     )
 
 
-def parse_rule(raw: object, expected_id: str) -> RuleConfig:
+def declared_param_keys(rule_id: str, factory: DetectorFactory) -> frozenset[str]:
+    """그 룰 id 를 맡은 탐지 모듈이 적은 `PARAM_KEYS` 를 읽는다 (T1261).
+
+    Args:
+        rule_id: 룰 id.
+        factory: 그 id 로 등록된 팩토리 — 모듈은 `factory.__module__` 로 찾는다.
+
+    Returns:
+        탐지기가 읽는 키(세션 집행 칸은 뺀 것).
+
+    Raises:
+        RuleConfigError: 모듈이 목록을 안 적었거나 · 룰 id 별 목록에 이 id 가 없거나 · 꼴이 틀린
+            경우. 목록이 없는 탐지기를 "아무 키나 받음" 으로 두면 이 검사가 통째로 빠진다.
+    """
+    module = importlib.import_module(factory.__module__)
+    declared: object = getattr(module, PARAM_KEYS_ATTR, None)
+    if isinstance(declared, Mapping):
+        per_rule = cast("Mapping[str, object]", declared).get(rule_id)
+        if per_rule is None:
+            raise RuleConfigError(
+                f"{factory.__module__}.{PARAM_KEYS_ATTR} 에 '{rule_id}' 의 키 목록이 없다"
+            )
+        declared = per_rule
+    if not isinstance(declared, frozenset):
+        raise RuleConfigError(
+            f"탐지 모듈 {factory.__module__} 이 {PARAM_KEYS_ATTR}(읽는 룰 키 목록)를 "
+            f"frozenset 으로 적지 않았다 — 목록이 없으면 룰 파일의 오타를 잡을 수 없다 (T1261)"
+        )
+    return frozenset(str(key) for key in cast("frozenset[object]", declared))
+
+
+@functools.cache
+def param_keys_by_rule() -> Mapping[str, frozenset[str]]:
+    """등록된 룰 id → 룰 파일 `params:` 에 쓸 수 있는 키(탐지기 키 + 세션 집행 칸).
+
+    Returns:
+        설치된 탐지기 전부의 표. 설치된 패키지는 실행 중에 안 바뀌므로 한 번만 만든다
+        (`load_rules` 는 API 요청마다도 불린다).
+
+    Raises:
+        RuleConfigError: 목록을 안 적은 탐지 모듈이 있는 경우 (`declared_param_keys`).
+    """
+    return {
+        rule_id: declared_param_keys(rule_id, factory) | SESSION_PARAM_KEYS
+        for rule_id, factory in plugins.discovered_detectors()
+    }
+
+
+def parse_rule(
+    raw: object, expected_id: str, known_params: frozenset[str] | None = None
+) -> RuleConfig:
     """파싱된 매핑에서 `RuleConfig` 를 만든다.
 
     Args:
         raw: YAML 파싱 결과.
         expected_id: 파일명에서 온 기대 `rule_id`.
+        known_params: `params:` 에 쓸 수 있는 키. None 이면 `params` 키를 맞대지 않는다 —
+            등록되지 않은 룰 id(레지스트리가 "설정만 있고 코드가 없다" 로 따로 막는다)와
+            모양만 보는 시험용이다. `load_rules` 는 등록된 id 에 늘 목록을 넘긴다.
 
     Returns:
         룰 설정.
 
     Raises:
         RuleConfigError: 최상위가 매핑이 아니거나, 필수 키 누락, 알 수 없는 키,
-            `rule_id` 불일치, 알 수 없는 버킷.
+            `rule_id` 불일치, 알 수 없는 버킷, `params` 의 모르는 키(T1261).
     """
     if not isinstance(raw, dict):
         raise RuleConfigError(f"{expected_id}: 최상위는 매핑이어야 한다 (받은 값: {type(raw)})")
@@ -192,6 +267,14 @@ def parse_rule(raw: object, expected_id: str) -> RuleConfig:
     raw_params: object = block.get("params") or {}
     if not isinstance(raw_params, dict):
         raise RuleConfigError(f"{rule_id}: params 는 매핑이어야 한다")
+    if known_params is not None:
+        names = (str(key) for key in cast(dict[object, object], raw_params))
+        stray = sorted(key for key in names if key not in known_params)
+        if stray:
+            raise RuleConfigError(
+                f"{rule_id}: params 에 모르는 키 {stray} — 탐지기가 읽지 않는 키는 말없이 코드 "
+                f"기본값으로 돈다(여럿이 '0 = 문 없음'). 허용: {sorted(known_params)} (T1261)"
+            )
     params = {
         str(key): _coerce(value, rule_id, str(key))
         for key, value in cast(dict[str, object], raw_params).items()
@@ -220,16 +303,21 @@ def load_rules(directory: Path | None = None) -> dict[str, RuleConfig]:
         `rule_id` → 설정. 디렉터리가 없으면 빈 dict.
 
     Raises:
-        RuleConfigError: 파일이 있는데 파싱·검증에 실패한 경우.
+        RuleConfigError: 파일이 있는데 파싱·검증에 실패한 경우 — `params` 에 탐지기가 읽지 않는
+            키가 있는 경우 포함(T1261).
 
     Note:
         디렉터리 부재는 허용한다 — 셋업 플러그인이 아직 없는 Phase 1 초반의 정상
         상태다. 파일이 **있는데 깨진** 경우만 거부한다.
 
+        `params` 키 검사는 **파일**에만 건다. 연구 · 재현이 읽은 뒤 메모리에서 값을 바꿔 끼우는
+        길(`--rule-set` 등)은 여기를 안 지난다 — 그 길의 키는 그 도구가 책임진다.
+
         정렬된 순서로 읽는다. 순서가 결과에 영향을 주면 안 되지만, 오류 메시지가
         실행마다 달라지는 것도 디버깅을 방해한다 (원칙 P1 의 정신).
     """
     catalog: dict[str, RuleConfig] = {}
+    known = param_keys_by_rule()
     # T224 — 접점 순서로 합친다: 전략 패키지(entry point) → 환경 변수 → 저장소 기본.
     #        없는 디렉토리는 건너뛴다.
     for target in plugins.rule_dirs(directory):
@@ -240,7 +328,7 @@ def load_rules(directory: Path | None = None) -> dict[str, RuleConfig]:
                 raw = yaml.safe_load(path.read_text(encoding="utf-8"))
             except (OSError, yaml.YAMLError) as exc:
                 raise RuleConfigError(f"{path} 를 읽을 수 없다: {exc}") from exc
-            config = parse_rule(raw, path.stem)
+            config = parse_rule(raw, path.stem, known.get(path.stem))
             if config.rule_id in catalog:
                 raise RuleConfigError(
                     f"룰 id 가 중복됐다: '{config.rule_id}' ({path}) — "

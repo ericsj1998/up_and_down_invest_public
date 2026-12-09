@@ -191,6 +191,13 @@ def build(params: RuleParams) -> SampleMaCrossDetector:
     return SampleMaCrossDetector(rule_params=params)
 
 
+PARAM_KEYS = frozenset({"allow_short", "fast", "rr", "sl_atr", "slow"})
+"""룰 파일 `params:` 에서 이 탐지기가 읽는 키 — 밖의 키는 로드 오류 (T1261 · `load_rules`).
+
+키를 새로 읽으면 여기에도 적는다(시험 `test_rule_param_keys` 가 읽는 키와 맞댄다).
+"""
+
+
 def register() -> tuple[tuple[str, DetectorFactory], ...]:
     """Entry point `updown.detectors` — 이 모듈이 맡는 룰 id 와 팩토리 (T224).
 

@@ -412,6 +412,16 @@ class RefSmaDown:
 
 
 REF_REGIME_STATES = ("s1", "s4")
+
+REF_REGIME_MULT_NAMES: dict[str, frozenset[str]] = {
+    "s1": frozenset({"안착", "되밀림", "없음"}),
+    "s4": frozenset({"hold_up", "fail_up", "hold_dn", "fail_dn"}),
+}
+"""상태마다 러너가 주입하는 국면 이름 — `reference.pivot_states` 가 내는 값 그대로.
+
+선언 `entry_ref_regime_tilt.mults` 의 이름은 이 안에서만 받는다(T1261) — 이름을 잘못 적으면
+`mult_of` 가 그 국면에서 영영 1 배를 돌려주고 아무도 모른다.
+"""
 """`RefRegimeTilt.state` — s1 = 60 일 안 마지막 전고점 **돌파** 사건(안착 · 되밀림 · 없음) ·
 s4 = 마지막 사건 넷 중 하나(hold_up · fail_up · hold_dn · fail_dn · 모름)."""
 

@@ -76,6 +76,9 @@ class RuleParams:
             보이지만, 이 값은 설정이 **없을 때만** 쓰는 안전망이고 실제 값의 주인은 룰
             YAML 이다. 탐지기마다 같은 헬퍼(`_iparam`·`_param_int`)를 복제하던 것을
             여기로 모았다 (2026-09-16).
+
+            키를 **잘못 적은** 경우는 여기 오기 전에 막힌다 — 룰 파일의 키는 로드할 때
+            탐지 모듈의 `PARAM_KEYS` 와 맞대고 모르는 키는 로드 오류다(T1261 · 규칙 #8).
         """
         value = self.values.get(key)
         return int(value) if value is not None else default
@@ -249,3 +252,12 @@ class SetupDetector(Protocol):
 
 type DetectorFactory = Callable[[RuleParams], SetupDetector]
 """룰 파라미터 → 탐지기. entry point `updown.detectors` 가 등록하는 것이 이것이다 (T224)."""
+
+type ParamKeys = frozenset[str] | Mapping[str, frozenset[str]]
+"""탐지 모듈이 룰 파일 `params:` 에서 읽는 키 — 모듈 상수 `PARAM_KEYS` 의 꼴 (T1261).
+
+모듈 하나가 한 탐지기를 여러 룰 id 로 등록하면 `frozenset` 하나(그 id 전부에 같은 목록) ·
+룰 id 마다 다른 탐지기를 만들면 `{룰 id: 목록}` 이다. 로더(`rules.load_rules`)가 이 목록 밖의 키를
+로드 오류로 올리고, 시험(`tests/test_rule_param_keys.py`)이 목록과 탐지기가 실제로 읽는 키
+(`as_int` · `as_decimal` · `values.get` 의 글자 키)를 맞댄다.
+"""

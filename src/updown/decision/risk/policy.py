@@ -417,6 +417,27 @@ def _flag(value: object, field: str) -> bool:
     return value
 
 
+_TOP_KEYS = frozenset(
+    {
+        "anchors",
+        "risk_pct_hard_cap",
+        "trailing_enabled_buckets",
+        "atr_stop_multiple_candidates",
+        "stop_liquidation_cap_ratio",
+        "stop_min_pct",
+        "stop_protect_ratio",
+        "merged_liq_buffer_ratio",
+        "entry_try_next_candidate",
+        "leverage_needing_stop_cap",
+        "funding_shortfall_tolerance_pct",
+    }
+)
+"""`config/risk.yml` 맨 위에 쓸 수 있는 키 — `parse_settings` 가 읽는 것 그대로 (T1261).
+
+키를 새로 읽으면 여기에도 적는다(시험이 `parse_settings` 가 읽는 키와 맞댄다).
+"""
+
+
 def parse_settings(raw: Mapping[str, object]) -> RiskSettings:
     """파싱된 매핑에서 설정을 만든다.
 
@@ -432,7 +453,15 @@ def parse_settings(raw: Mapping[str, object]) -> RiskSettings:
     Note:
         **알 수 없는 키를 무시하지 않는다.** 오타 난 키를 조용히 넘기면 "설정을 바꿨는데
         동작이 안 바뀐다"가 되고, 리스크 정책에서 그것은 의도보다 큰 포지션으로 이어진다.
+        맨 위 키도 `_TOP_KEYS` 밖이면 멈춘다(T1261 — 전에는 `anchors` 안만 막아, 손절 하한 ·
+        합친 청산가 버퍼 같은 키를 오타 내면 그 장치가 말없이 꺼졌다).
     """
+    stray = sorted(str(key) for key in raw if str(key) not in _TOP_KEYS)
+    if stray:
+        raise RiskConfigError(
+            f"리스크 설정 맨 위에 알 수 없는 키: {stray} — 허용: {sorted(_TOP_KEYS)}. 오타 난 "
+            f"키는 말없이 '없음'(끔 · 코드 기본값)이 된다 (T1261 · 절대 규칙 #8)"
+        )
     anchors_raw = raw.get("anchors")
     if not isinstance(anchors_raw, dict):
         raise RiskConfigError(f"`anchors` 는 매핑이어야 한다 — 받은 값: {anchors_raw!r}")
