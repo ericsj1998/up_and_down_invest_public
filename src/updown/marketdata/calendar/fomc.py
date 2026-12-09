@@ -17,14 +17,20 @@
 
 🔴 페이지 구조가 바뀌면 이 파서는 **빈 목록**을 돌려준다. 배치는 빈 목록을 "일정 없음" 이 아니라
 실패로 다뤄야 한다(규칙 #8) — `sync_fomc.py` 가 그렇게 한다.
+
+결정일 → 결정 발표 시각(UTC)도 여기 한 곳에서 바꾼다(`decision_times` · T1281) — 배치가 매매 문 재료
+(`config/market_releases.yml`)에 적는 값과 실계좌 점검이 맞대는 값이 같은 규칙을 쓰게.
 """
 
 from __future__ import annotations
 
 import calendar
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
+
+from updown.marketdata.calendar.events import at_new_york
 
 MONTHS = {name.lower(): idx for idx, name in enumerate(calendar.month_name) if name}
 MONTHS.update({name.lower(): idx for idx, name in enumerate(calendar.month_abbr) if name})
@@ -112,4 +118,22 @@ def _meeting(year: int, month_text: str, days: str, star: bool) -> FomcMeeting |
     return FomcMeeting(starts=starts, decides=decides, projections=star)
 
 
-__all__ = ["FomcMeeting", "parse_fomc_page"]
+def decision_times(days: Iterable[date], local: time, since: datetime) -> list[datetime]:
+    """결정일들 → `since` 이상인 결정 발표 시각(UTC).
+
+    뉴욕 현지 시각을 tz DB 로 바꾼다(`at_new_york`) — 서머타임을 손으로 세지 않는다(규칙 #7). 3 월 ·
+    11 월 회의는 같은 14:00 이라도 바뀐 날 앞뒤로 UTC 가 18:00 · 19:00 으로 갈린다.
+
+    Args:
+        days: 결정일들(뉴욕 날짜).
+        local: 결정 발표 시각(뉴욕 현지 · 달력 설정 `fomc.time`).
+        since: 이 시각 이상만 남긴다(지난 회의는 안 본다).
+
+    Returns:
+        오름차순 · 중복 없음.
+    """
+    out = {at for d in days if (at := at_new_york(d, local)) is not None and at >= since}
+    return sorted(out)
+
+
+__all__ = ["FomcMeeting", "decision_times", "parse_fomc_page"]

@@ -15,11 +15,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Any, cast
 
+from updown.marketdata.calendar.config import Fomc
+from updown.marketdata.calendar.fomc import decision_times, parse_fomc_page
 from updown.orchestration.live_review.attribution import TradeMoney, fill_basis, money_of
 from updown.orchestration.live_review.health import gate_of, why_no_entry
-from updown.orchestration.live_review.snapshot import Snapshot, Trade, dec, when
+from updown.orchestration.live_review.snapshot import PageFetch, Snapshot, Trade, dec, when
 from updown.orchestration.rebalancer.anchor import DNW_TYPES, outside_since, row_time
 
 KST = timezone(timedelta(hours=9))
@@ -835,7 +838,7 @@ def now_rows(
     )
     rows.append(outside_row(snap, now, days))
     rows.append(universe_row(snap.fund, now))
-    rows.append(_releases_row_now(now))
+    rows.append(_releases_row_now(now, snap.fomc_page))
     core_dd = twr_drawdown(snap.fund.get("core_twr"))
     fund_dd = twr_drawdown(snap.fund.get("twr"))
     at_s = brake_threshold(snap.fund)
@@ -856,23 +859,119 @@ def now_rows(
 
 RELEASES_WARN_DAYS = 14
 """발표 일정의 끝이 이 일수 안이면 ⚠️ — 그 뒤엔 발표 앞뒤 문을 선언한 다리가 신규 진입을 보류한다."""
+CALENDAR_PATH = Path("config/calendar.yml")
+"""화면 달력 설정 — FOMC 결정일 · 시각(뉴욕)을 매매 문 재료와 맞댄다(T1281)."""
+FOMC_SHOW = 3
+"""어긋난 시각을 몇 개까지 적나 — 나머지는 개수만."""
 
 
-def releases_row(schedule: Any, now: datetime, *, declared: bool) -> Row:
-    """발표 일정 줄 — 진입 문 `entry_event_window` 가 읽는 일정이 언제까지 있나.
+def _only(name: str, mine: Sequence[datetime], other: Sequence[datetime]) -> str:
+    extra = sorted(set(mine) - set(other))
+    if not extra:
+        return ""
+    shown = ", ".join(f"{t:%Y-%m-%d %H:%M}" for t in extra[:FOMC_SHOW])
+    more = f" 외 {len(extra) - FOMC_SHOW}" if len(extra) > FOMC_SHOW else ""
+    return f"{name}에만 {shown}{more}"
+
+
+def _apart(a_name: str, a: Sequence[datetime], b_name: str, b: Sequence[datetime]) -> str:
+    """두 목록이 어디서 다른가 — `일정에만 … · 달력에만 …`(UTC)."""
+    return " · ".join(x for x in (_only(a_name, a, b), _only(b_name, b, a)) if x)
+
+
+def fomc_agreement(
+    listed: Sequence[datetime] | None,
+    fomc: Fomc | None,
+    page: PageFetch,
+    now: datetime,
+) -> tuple[str, bool]:
+    """앞으로 올 FOMC 결정 시각이 세 곳에서 같은가 (T1281).
+
+    (가) 화면 달력(`config/calendar.yml` 날짜 + 시각) ↔ 매매 문 재료
+    (`config/market_releases.yml`) — 파일만 읽으므로 늘 돈다. (나) 연준 페이지(끌어오기 단계가
+    받아 둔 것) ↔ 두 파일 — 못 받았거나 못 읽었으면 "못 봄" 이다(조용히 넘기지 않는다 · 규칙 #8).
+    지난 회의는 안 본다(지난 줄은 고치지 않는다).
+
+    Args:
+        listed: 매매 문 재료의 FOMC 시각(UTC). 그 종류가 없으면 None.
+        fomc: 화면 달력의 FOMC 설정 · 못 읽었으면 None.
+        page: 끌어오기 단계가 받아 둔 연준 페이지.
+        now: 지금(UTC) — 이 시각 이상만 맞댄다.
+
+    Returns:
+        (값 글, 어긋남이나 못 봄이 있나).
+    """
+    if listed is None:
+        return "⚠️ 일정에 FOMC 목록이 없다", True
+    rel = sorted({t for t in listed if t >= now})
+    if fomc is None or fomc.local_time is None:
+        return "⚠️ FOMC 맞대기 못 봄(config/calendar.yml 을 못 읽었거나 fomc.time 이 없다)", True
+    local = fomc.local_time
+    cal = decision_times(fomc.dates, local, now)
+    parts: list[str] = []
+    off = False
+    if cal == rel:
+        parts.append(f"앞으로 FOMC {len(rel)} 회 달력 = 일정")
+    else:
+        off = True
+        parts.append(f"⚠️ 달력 ↔ 일정 다름({_apart('일정', rel, '달력', cal)})")
+    if page.text is None:
+        off = True
+        why = (
+            f"받기 실패 {page.error}"
+            if page.error
+            else "이 스냅샷에 없음 — make live-check 로 다시 받는다"
+        )
+        parts.append(f"⚠️ 연준 표 못 봄({why})")
+        return " · ".join(parts), off
+    meetings = parse_fomc_page(page.text)
+    if not meetings:
+        parts.append("⚠️ 연준 표 못 봄(페이지에서 회의를 못 읽음 — 구조가 바뀌었다 · 파서를 본다)")
+        return " · ".join(parts), True
+    fed = decision_times((m.decides for m in meetings), local, now)
+    wrong = [(name, mine) for name, mine in (("일정", rel), ("달력", cal)) if mine != fed]
+    if not wrong:
+        parts.append("연준 표와 같음")
+    else:
+        off = True
+        parts.append(
+            "⚠️ 연준 표와 다름 — "
+            + " / ".join(f"{name}: {_apart(name, mine, '표', fed)}" for name, mine in wrong)
+        )
+    return " · ".join(parts), off
+
+
+def releases_row(
+    schedule: Any,
+    now: datetime,
+    *,
+    declared: bool,
+    fomc: Fomc | None,
+    page: PageFetch,
+) -> Row:
+    """발표 일정 줄 — 진입 문 `entry_event_window` 가 읽는 일정이 언제까지 있나 · FOMC 날짜가 맞나.
+
+    결정론이다 — 파일 · 네트워크 · 현재 시각을 안 만지고 인자로만 판단한다(파일 읽기는
+    `_releases_row_now` · 페이지 받기는 끌어오기 단계 `pull_live_review.sh`).
 
     Args:
         schedule: 발표 일정(`ReleaseSchedule`) · 못 읽었으면 None.
         now: 지금(UTC).
         declared: 그 문을 선언한 매매법이 있나.
+        fomc: 화면 달력의 FOMC 설정 · 못 읽었으면 None.
+        page: 끌어오기 단계가 받아 둔 연준 일정 페이지.
 
     Returns:
         점검 줄. 끝을 넘었거나 못 읽었으면 ⛔(그 문을 선언한 다리가 신규 진입을 멈춘 상태다) ·
-        `RELEASES_WARN_DAYS` 일 안이면 ⚠️. 선언이 없으면 정보 줄.
+        `RELEASES_WARN_DAYS` 일 안이거나 FOMC 가 어긋났거나 연준 표를 못 봤으면 ⚠️(T1281). 선언이
+        없으면 정보 줄.
     """
     basis = (
         f"일정 끝까지 {RELEASES_WARN_DAYS} 일 넘게 · 끝을 넘기면 발표 앞뒤 문을 선언한 숏 다리가 "
-        "신규 진입을 보류한다 — 갱신 = scripts/research/t877_release_schedule.py → 배포"
+        "신규 진입을 보류한다 — 갱신 = scripts/research/t877_release_schedule.py → 배포 · "
+        "앞으로 올 FOMC 결정 시각이 달력(config/calendar.yml) = 일정(config/market_releases.yml)"
+        " = 연준 표(끌어오기 때 받음)여야 ✅ · 다르거나 못 보면 ⚠️ — "
+        "고침 = make sync-fomc → 커밋 → 배포"
     )
     if not declared:
         return Row("now", "발표 일정", "info", "선언한 매매법 없음", basis)
@@ -886,26 +985,35 @@ def releases_row(schedule: Any, now: datetime, *, declared: bool) -> Row:
         if left < timedelta(days=RELEASES_WARN_DAYS)
         else "ok"
     )
+    times = cast("Mapping[str, Sequence[datetime]]", schedule.times)
+    agree, off = fomc_agreement(times.get("fomc"), fomc, page, now)
+    if off and status == "ok":
+        status = "warn"
     return Row(
         "now",
         "발표 일정",
         status,
-        f"끝 {schedule.horizon:%Y-%m-%d %H:%M} UTC · 남은 {left.days} 일",
+        f"끝 {schedule.horizon:%Y-%m-%d %H:%M} UTC · 남은 {left.days} 일 · {agree}",
         basis,
     )
 
 
-def _releases_row_now(now: datetime) -> Row:
-    """저장소의 선언 · 일정으로 `releases_row` 를 만든다(못 읽으면 ⛔)."""
+def _releases_row_now(now: datetime, page: PageFetch) -> Row:
+    """저장소의 선언 · 일정 · 달력으로 `releases_row` 를 만든다(일정을 못 읽으면 ⛔)."""
     from updown.analysis.playbook.select import load_playbooks
     from updown.common.domain.releases import ReleaseConfigError, load_release_schedule
+    from updown.marketdata.calendar.config import load_calendar_config
 
     declared = any(b.entry_event_window is not None for b in load_playbooks())
     try:
         schedule = load_release_schedule()
     except ReleaseConfigError:
         schedule = None
-    return releases_row(schedule, now, declared=declared)
+    try:
+        fomc = load_calendar_config(CALENDAR_PATH).fomc
+    except ValueError:
+        fomc = None
+    return releases_row(schedule, now, declared=declared, fomc=fomc, page=page)
 
 
 def universe_row(fund: Mapping[str, Any], now: datetime) -> Row:

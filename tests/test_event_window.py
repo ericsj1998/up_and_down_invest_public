@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -128,16 +128,23 @@ def test_session_gate_holds_inside_the_window_and_when_unknown() -> None:
 
 
 def test_check_row_warns_before_the_schedule_runs_out() -> None:
-    from updown.orchestration.live_review.check import releases_row
+    from functools import partial
 
+    from updown.marketdata.calendar.config import Fomc
+    from updown.orchestration.live_review.check import releases_row
+    from updown.orchestration.live_review.snapshot import PageFetch
+
+    # FOMC 는 세 곳(달력 · 일정 · 연준 표)을 같게 둔다 — 여기는 일정의 끝만 본다(어긋남은 T1281).
+    page = (
+        '<h4><a id="1">2026 FOMC Meetings</a></h4>'
+        '<div class="fomc-meeting__month"><strong>December</strong></div>'
+        '<div class="fomc-meeting__date">15-16</div>'
+    )
+    calendar = Fomc("FOMC", "", None, (E2.date(),), time(14, 0))
+    row = partial(releases_row, fomc=calendar, page=PageFetch(text=page))
     now = SCHEDULE.horizon - timedelta(days=30)
-    assert releases_row(SCHEDULE, now, declared=True).status == "ok"
-    assert (
-        releases_row(SCHEDULE, SCHEDULE.horizon - timedelta(days=10), declared=True).status
-        == "warn"
-    )
-    assert (
-        releases_row(SCHEDULE, SCHEDULE.horizon + timedelta(hours=1), declared=True).status == "bad"
-    )
-    assert releases_row(None, now, declared=True).status == "bad"
-    assert releases_row(None, now, declared=False).status == "info"
+    assert row(SCHEDULE, now, declared=True).status == "ok"
+    assert row(SCHEDULE, SCHEDULE.horizon - timedelta(days=10), declared=True).status == "warn"
+    assert row(SCHEDULE, SCHEDULE.horizon + timedelta(hours=1), declared=True).status == "bad"
+    assert row(None, now, declared=True).status == "bad"
+    assert row(None, now, declared=False).status == "info"

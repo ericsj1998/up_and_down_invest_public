@@ -246,6 +246,34 @@ class Order:
     text: str
 
 
+FOMC_PAGE = "fomc_page.html"
+"""끌어오기 단계가 받아 둔 연준 회의 일정 페이지(`sync_fomc.py --save-page` · T1281).
+
+못 받았으면 본문 대신 옆 `fomc_page.err` 에 까닭 한 줄이 있다."""
+
+
+@dataclass(frozen=True, slots=True)
+class PageFetch:
+    """끌어오기 단계가 받아 둔 공개 페이지 한 장 (T1281).
+
+    셋을 가른다 — 받음(`text`) · 못 받음(`error` = 까닭 한 줄) · 이 스냅샷에 없음(둘 다 빔 ·
+    옛 덤프). 못 받은 것을 "다른 것 없음" 으로 접지 않도록 보고서가 셋을 따로 적는다(규칙 #8).
+    """
+
+    text: str | None = None
+    error: str = ""
+
+
+def _page(path: Path) -> PageFetch:
+    """`fomc_page.html` · 옆 `.err` 를 읽는다. 본문이 있으면 본문이 이긴다."""
+    if path.exists():
+        return PageFetch(text=path.read_text(encoding="utf-8", errors="replace"))
+    err = path.with_suffix(".err")
+    if err.exists():
+        return PageFetch(error=err.read_text(encoding="utf-8").strip() or "까닭 모름")
+    return PageFetch()
+
+
 @dataclass(slots=True)
 class Snapshot:
     """끌어온 한 벌."""
@@ -263,6 +291,10 @@ class Snapshot:
 
     None 이면 덤프에 그 파일이 없다(옛 덤프) — 빈 목록(막힌 후보 0)과 가른다.
     """
+    fomc_page: PageFetch = field(default_factory=PageFetch)
+    """연준 회의 일정 페이지 — 로컬이 끌어오기 때 받는다(서버 덤프가 아니다).
+
+    "발표 일정" 줄이 달력 · 일정 파일과 맞댄다(T1281)."""
 
 
 BLOCKED_COLUMNS = ("ts", "payload_json")
@@ -401,6 +433,7 @@ def load_snapshot(path: Path) -> Snapshot:
         events=events,
         exchange=exchange,
         blocked=_blocked(path / "blocked.tsv"),
+        fomc_page=_page(path / FOMC_PAGE),
     )
 
 

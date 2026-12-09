@@ -35,6 +35,8 @@ fomc:
   # 🔴 API 가 없다(FRED 101 은 위 이유로 못 쓴다). 연준 페이지를 읽어 이 목록을 다시 쓰는 배치가 있다 —
   #    `make sync-fomc` (scripts/ops/sync_fomc.py) · GitHub Actions 가 달마다 돌려 바뀌면 커밋한다.
   #    아래 줄은 그 배치가 쓴다. 손으로 고치면 다음 배치가 페이지 값으로 되돌린다.
+  #    같은 배치가 매매 문 재료 `config/market_releases.yml` 의 앞으로 올 `events.fomc` 도 같이 맞춘다(T1281 ·
+  #    지난 줄은 안 건드림). 그 시각 = 결정일 + 아래 `time`(뉴욕 현지)을 tz DB 로 바꾼 UTC — `time` 을 바꾸면 매매 문도 바뀐다.
   label: FOMC 금리 결정
   note: 연준 정책 발표문 — 기준금리와 성명 (회의 둘째 날)
   url: https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm
