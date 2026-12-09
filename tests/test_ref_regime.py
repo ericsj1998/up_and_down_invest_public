@@ -59,6 +59,9 @@ def fake_runner(books: tuple[str, ...], bars: list[Any]) -> Any:
             ref_surge=None,
             ref_sma_down=None,
             ref_vol=(),
+            # T1283 — 가상 보유 걷기가 세션의 β · 판 배율로 손절 상한을 셈한다(β 없음 = 룰 값)
+            stop_cap_ratio=None,
+            ledger=SimpleNamespace(leverage=Decimal(4)),
         ),
         _quotes=SimpleNamespace(get_candles=get_candles),
         _ref_regime_at=None,

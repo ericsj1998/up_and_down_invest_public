@@ -91,7 +91,7 @@ from updown.decision.rank_order import lookback_return
 from updown.decision.risk.merged_liquidation import MergedLeg, check_merged_liquidation
 from updown.decision.risk.policy import funding_shortfall
 from updown.decision.risk.policy import load_settings as load_risk_settings
-from updown.decision.sizing import MAINTENANCE_MARGIN
+from updown.decision.sizing import MAINTENANCE_MARGIN, capped_stop
 from updown.marketdata.adapter import BrokerAdapter, QuoteAdapter, RequestCounting
 from updown.marketdata.ingest.timeframes import interval_seconds
 from updown.marketdata.provider import universe_source, venue_flow_source
@@ -184,6 +184,34 @@ def _warm_registry() -> SetupRegistry:
     (T759 — 판마다 선언 파싱이 루프를 43 ~ 50 초 막았다). 룰은 배포 사이에 안 바뀐다.
     """
     return SetupRegistry.from_plugins(load_rules())
+
+
+def warm_stop_cap(ratio: Decimal | None, leverage: Decimal) -> Decimal | None:
+    """가상 보유 걷기(T811)의 손절 거리 상한 — 세션이 진입 손절을 당기는 그 값 (T1283).
+
+    Args:
+        ratio: 세션의 β(`stop_cap_ratio` · `config/risk.yml` `stop_liquidation_cap_ratio`).
+            None 이면 세션도 안 당긴다.
+        leverage: 판 배율(세션 원장 `ledger.leverage` — `_cap_to_liquidation` 이 쓰는 값).
+
+    Returns:
+        진입가 대비 비율(6 배 판 0.064666… · 4 배 판 0.098). β 가 없으면 None(걷기는 룰 값 그대로).
+
+    Raises:
+        ValueError: 그 배율에 청산 여유가 없을 때(`capped_stop` 과 같다 — 그런 판은 세션이 먼저
+            멈춘다).
+
+    Note:
+        세션과 **같은 함수**(`capped_stop`)로 셈한다 — 가장 먼 롱 손절(0)을 넣으면 상한 선이
+        그대로 나오고, 그 선은 진입가에 비례하므로 거리 비율은 진입가와 상관없다. 탐지기는 결정
+        층을 부를 수 없어(import-linter) 이 비율을 값으로 받는다. 룰 값보다 넓으면 탐지기가 룰
+        값을 쓴다(당기기만).
+    """
+    if ratio is None:
+        return None
+    one = Decimal(1)
+    floor = capped_stop(entry=one, stop=Decimal(0), leverage=leverage, ratio=ratio, short=False)
+    return one - floor
 
 
 WARM_BARS = 5
@@ -10418,10 +10446,15 @@ class LiveRunner:
             1 ms). 레지스트리는 프로세스에서 한 번만 만든다(`_warm_registry`). 로그는 구간이
             바뀔 때만 남긴다. 진입 봉이 아직 안 쌓였으면 다음 주입 때 다시 본다. 실패는 지금까지
             동작(막지 않음)으로 두고 남긴다(규칙 #8).
+
+            🔴 T1283 — 걷기 손절은 세션이 실제로 거는 손절과 같은 거리로 걷는다(`warm_stop_cap` ·
+            판 배율 · β). 6 배 판에서 걷기만 룰 10% 로 걸어, 연구가 6.47% 손절 봉에서 다시 사는
+            봉을 막았다(T1282 §7 ①).
         """
         try:
             window: list[Candle] | None = None
             out: dict[str, tuple[tuple[datetime, datetime], ...]] = {}
+            stop_cap = warm_stop_cap(self._session.stop_cap_ratio, self._session.ledger.leverage)
             for book in self._session.playbooks:
                 vpct = book.entry_ref_vol_pct
                 hold = book.max_hold_bars
@@ -10442,7 +10475,7 @@ class LiveRunner:
                 for rule_id in book.setups:
                     walker = getattr(_warm_registry().get(rule_id).detector, "warm_holds", None)
                     if walker is not None:
-                        spans += walker(window, hold_bars=hold, ref_ok=ref_ok)
+                        spans += walker(window, hold_bars=hold, ref_ok=ref_ok, stop_cap=stop_cap)
                 if spans:
                     out[book.playbook_id] = tuple(sorted(spans))
             changed = out != self._session.warm_holds
